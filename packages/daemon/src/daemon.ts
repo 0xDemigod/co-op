@@ -582,6 +582,7 @@ export interface RestackResult {
 }
 
 interface LocalSession extends SessionState {
+  id: string;
   prompt: string;
   promptAt: number;
   lastSeen: number;
@@ -618,6 +619,8 @@ interface Notice {
   /** Of a conflict that is only between main and their version: told, and for as long as it holds, but no turn waits for it (#385). */
   main?: boolean;
   first?: string | undefined;
+  /** Of a plan: `Light.by`. */
+  by?: string | undefined;
 }
 
 /**
@@ -855,7 +858,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
   let version = 0;
   let lastPublished = '';
   /** `begun`: the files it names that have been changed since it was written. Once merged they are not planned any more. */
-  let ownPlan: (OwnPlan & { at: number; sessionId: string; symbols: Map<string, string[]>; begun: Set<string> }) | null = null;
+  let ownPlan: (OwnPlan & { at: number; sessionId: string; isSubagent?: boolean; symbols: Map<string, string[]>; begun: Set<string> }) | null = null;
   /** The code graph of this checkout; null until loaded, and for good when it cannot be. */
   let code: LocalGraph | null = null;
   let graphLoading = true;
@@ -913,7 +916,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
       if (saved.root !== place || !saved.shared) return;
       for (const item of Array.isArray(saved.sessions) ? saved.sessions.slice(0, 50) : []) {
         if (typeof item.id !== 'string' || typeof item.prompt !== 'string') continue;
-        sessions.set(item.id, { ...newSessionState(), prompt: item.prompt.slice(0, LIMITS.maxWhatLength), promptAt: Number(item.promptAt) || 0, lastSeen: Number(item.lastSeen) || 0, holds: 0, began: 0 });
+        sessions.set(item.id, { ...newSessionState(), id: item.id, prompt: item.prompt.slice(0, LIMITS.maxWhatLength), promptAt: Number(item.promptAt) || 0, lastSeen: Number(item.lastSeen) || 0, holds: 0, began: 0 });
         // Where 2.0.0 had them.
         if (Array.isArray(item.tasks) && item.tasks.length) lists.set(item.id, new Map(item.tasks as [string, PlanTask][]));
       }
@@ -924,7 +927,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
         for (const pair of Array.isArray(saved.plan.symbols) ? saved.plan.symbols : []) {
           if (Array.isArray(pair) && typeof pair[0] === 'string' && Array.isArray(pair[1])) symbols.set(pair[0], pair[1].filter((name): name is string => typeof name === 'string'));
         }
-        ownPlan = { title: plan.title, text: plan.text, tasks: plan.tasks, nodes: plan.nodes, symbols, begun: new Set(Array.isArray(saved.plan.begun) ? saved.plan.begun : []), at: Number(saved.plan.at) || Date.now(), sessionId: String(saved.plan.sessionId ?? '') };
+        ownPlan = { title: plan.title, text: plan.text, tasks: plan.tasks, nodes: plan.nodes, symbols, begun: new Set(Array.isArray(saved.plan.begun) ? saved.plan.begun : []), at: Number(saved.plan.at) || Date.now(), sessionId: String(saved.plan.sessionId ?? ''), isSubagent: saved.plan.isSubagent === true };
         // Up to 1.6 the tasks were saved without their ids, which count from 1, nor whose they are: '' until one goes on with them.
         if (!saved.tasks && !lists.size) lists.set('', new Map(plan.tasks.map((task, i) => [String(i + 1), task])));
       }
@@ -935,7 +938,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
 
   const session = (id: string): LocalSession => {
     let s = sessions.get(id);
-    if (!s) sessions.set(id, (s = { ...newSessionState(), prompt: '', promptAt: 0, lastSeen: 0, holds: 0, began: Date.now() }));
+    if (!s) sessions.set(id, (s = { ...newSessionState(), id, prompt: '', promptAt: 0, lastSeen: 0, holds: 0, began: Date.now() }));
     s.lastSeen = Date.now();
     return s;
   };
@@ -1048,9 +1051,11 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     const author = sessions.get(ownPlan.sessionId);
     if (!author || Date.now() - author.lastSeen > INTENT_TTL_MS) return [];
     const named = ownPlan.symbols;
+    // A subagent's plan is news to its session and to the others of it.
+    const by = ownPlan.isSubagent ? undefined : planner(ownPlan.sessionId);
     return nodes
       .filter((node) => !edited.has(node) && !begun.has(node))
-      .map((node) => ({ nodeId: node, path: node, kind: 'intent', areas: [], ...(named.has(node) ? { symbols: named.get(node) } : {}), touchedAt: at }));
+      .map((node) => ({ nodeId: node, path: node, kind: 'intent', areas: [], ...(named.has(node) ? { symbols: named.get(node) } : {}), touchedAt: at, by }));
   };
 
   /**
@@ -1318,7 +1323,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
 
   // ---- this checkout's plan ------------------------------------------------------------------
 
-  const setPlanText = async (sessionId: string, text: string): Promise<void> => {
+  const setPlanText = async ({ id: sessionId, isSubagent }: LocalSession, text: string): Promise<void> => {
     const clean = text.slice(0, LIMITS.maxPlanText);
     // Files the plan names, plus the files of the declarations it names in code spans.
     const symbols = code?.namedIn(clean) ?? new Map<string, string[]>();
@@ -1327,7 +1332,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     const open = (tasks: PlanTask[]) => tasks.some((task) => task.status !== 'completed');
     if (!open([...(lists.get(sessionId)?.values() ?? [])])) lists.delete(sessionId);
     const tasks = ownPlan && open(ownPlan.tasks) ? ownPlan.tasks : [];
-    ownPlan = { title: planTitle(clean), text: clean, tasks, nodes, symbols, begun: new Set(), at: Date.now(), sessionId };
+    ownPlan = { title: planTitle(clean), text: clean, tasks, nodes, symbols, begun: new Set(), at: Date.now(), sessionId, isSubagent };
     remember();
     publishPlan();
     await rescan();
@@ -1341,7 +1346,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
 
   // ---- relay ---------------------------------------------------------------------------------
 
-  const addNotice = (id: string, text: string, hold = false, more: Pick<Notice, 'moved' | 'again' | 'tried' | 'main'> = {}) => {
+  const addNotice = (id: string, text: string, hold = false, more: Pick<Notice, 'moved' | 'again' | 'tried' | 'main' | 'by'> = {}) => {
     if (noticeIds.has(id)) return;
     noticeIds.add(id);
     notices.push({ id, text, at: Date.now(), hold, ...more });
@@ -1463,14 +1468,18 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     }
 
     // Someone now plans to change files this checkout already has unmerged work in: say so once.
-    // By file: a plan of theirs that is carried out, or grows, is not news again for the rest of it.
-    const planned = peer.lights.filter((l) => l.kind === 'intent' && mine.has(l.path) && !noticeIds.has(`intent|${peer.clientId}|${l.path}`)).map((l) => l.path);
+    // By file: a plan of theirs that is carried out, or grows, is not news again for the rest of it. The plan of another session there is.
+    const by = peer.lights.find((l) => l.kind === 'intent')?.by;
+    const about = `intent|${peer.clientId}|${by}|`;
+    const planned = peer.lights.filter((l) => l.kind === 'intent' && mine.has(l.path) && !noticeIds.has(about + l.path)).map((l) => l.path);
     if (planned.length > 0) {
-      for (const path of planned) noticeIds.add(`intent|${peer.clientId}|${path}`);
+      for (const path of planned) noticeIds.add(about + path);
       const shown = planned.slice(0, 6).map(safeName).join(', ') + (planned.length > 6 ? ` and ${planned.length - 6} more` : '');
       addNotice(
-        `intent|${peer.clientId}|${planned.length}|${planned.join(',')}`,
+        `${about}${planned.length}|${planned.join(',')}`,
         `coop: ${fromName(peer)} plans to change ${shown}, where you have unmerged changes. Their plan: coop plan ${shellName(peer.user)}`,
+        false,
+        { by },
       );
     }
 
@@ -1881,7 +1890,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
       ? stack.builders(own.branch).some((item) => n.id.startsWith(`builder|${item.to}|`) && buildsHere(item))
       : !n.id.startsWith('taken|') || stack.adopted(own.branch).some((item) => n.id.startsWith(`taken|${item.from}|${item.path}|`));
 
-  const isNews = (s: LocalSession, n: Notice): boolean => !s.seen.has(`notice|${n.id}`) && !(n.tried?.state && s.heard?.get(n.tried.of) === n.tried.state);
+  const isNews = (s: LocalSession, n: Notice): boolean => !s.seen.has(`notice|${n.id}`) && !(n.tried?.state && s.heard?.get(n.tried.of) === n.tried.state) && n.by !== planner(s.id);
 
   const markHeard = (s: LocalSession, some: Notice[]): void => {
     for (const n of some) {
@@ -1937,14 +1946,15 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     s.filesTold = [...recent, ...others.map(() => Date.now())];
     const inFull = [...aboutFiles.filter(ownEdit).slice(0, MAX_FILES_TOLD), ...others];
     const counted = new Set(aboutFiles.filter((n) => !inFull.includes(n)));
-    const lines = fresh
+    // Two plans from one checkout can make the same sentence.
+    const lines = [...new Set(fresh
       .filter((n) => !counted.has(n) && (!n.id.startsWith('intent|') || !untold.has(n.id.split('|')[1])))
       .map(({ text, again }) => {
         if (!again) return text;
         if (s.toldLast?.get(again.topic) === again.state) return again.text;
         (s.toldLast ??= new Map()).set(again.topic, again.state);
         return text;
-      });
+      }))];
     lines.unshift(...new Set(fresh.flatMap(({ first }) => first ?? [])));
     for (const id of new Set([...counted].map((n) => n.id.split('|')[1] ?? ''))) {
       const theirs = [...counted].filter((n) => n.id.split('|')[1] === id);
@@ -2040,15 +2050,16 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
   const isHere = (light: Light): boolean => light.commit !== undefined && (ownCommits.commits.includes(light.commit) || made.commits.has(light.commit) || mainCommits.commits.has(light.commit));
   /** The board without what is on main by now, until its author fetches: a commit both branches have is unmerged all the same. */
   const unmerged = (): Presence[] => [...peers.values()].map((peer) => ({ ...peer, lights: peer.lights.filter((light) => !light.commit || !mainCommits.commits.has(light.commit)) }));
-  const hitsOf = (path: string, now: number): Hit[] => {
+  /** What others are doing to a file. The session's own plan, made in another checkout, is not others'. */
+  const hitsOf = (path: string, now: number, s: LocalSession): Hit[] => {
     // Of a file this large `coop show` gives nothing: no message sends the agent there (#448).
     const large = (statSync(join(repo.root, path), { throwIfNoEntry: false })?.size ?? 0) > LIMITS.maxCodeBytes;
-    return hitsOn(path, peers.values(), now).filter((hit) => !isHere(hit.light)).map((hit) => (large ? { ...hit, peer: { ...hit.peer, code: false } } : hit));
+    return hitsOn(path, peers.values(), now).filter((hit) => !isHere(hit.light) && hit.light.by !== planner(s.id)).map((hit) => (large ? { ...hit, peer: { ...hit.peer, code: false } } : hit));
   };
 
   /** Files this checkout's plan names that other checkouts are changing or plan to change. */
-  const planOverlaps = (now: number): PlanOverlap[] =>
-    (ownPlan?.nodes ?? []).map((node) => ({ path: node, hits: hitsOf(node, now) })).filter((o) => o.hits.length > 0);
+  const planOverlaps = (now: number, s: LocalSession): PlanOverlap[] =>
+    (ownPlan?.nodes ?? []).map((node) => ({ path: node, hits: hitsOf(node, now, s) })).filter((o) => o.hits.length > 0);
 
   /**
    * Other checkouts' changes one step away, in this checkout's graph, from what
@@ -2109,7 +2120,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     ]);
     // What git answers after this is in nothing that is said.
     const forecasts = new Map(known);
-    const hits = hitsOf(path, now);
+    const hits = hitsOf(path, now, s);
     await noteLanded([path], deadline, (id) => builtOn.add(id));
     const editKey = digest(JSON.stringify([tool, call.old_string, call.new_string, call.replace_all, call.content, call.edits]));
     // In conflict already with main, or not changed here, so that main did that: `coop adopt` leaves such a file out.
@@ -2240,10 +2251,10 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
       case 'PreToolUse': {
         if (tool === 'ExitPlanMode') {
           // Some versions pass the plan in the call; others only write it to the plan file (captured below).
-          if (typeof input.tool_input?.plan === 'string' && input.tool_input.plan.trim()) await setPlanText(sessionId, input.tool_input.plan);
+          if (typeof input.tool_input?.plan === 'string' && input.tool_input.plan.trim()) await setPlanText(s, input.tool_input.plan);
           if (!ownPlan || !relay?.connected) return null;
           const now = serverNow();
-          const decision = gatePlan(s, planOverlaps(now), now);
+          const decision = gatePlan(s, planOverlaps(now, s), now);
           return decision.deny ? deny(decision.deny) : null;
         }
         // The hook allows for two waits of this length in one call: the other is for the trial merges.
@@ -2255,7 +2266,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
           // An edit follows a read: their version is asked for now, so that the trial at the edit does not wait for the link (#43).
           for (const { peer, light } of sharingOn(path)) prepareTrial(path, peer, light).catch((error) => log(`could not prepare a trial of ${path}: ${String(error)}`));
           await noteLanded([path], sleep(TRIAL_WAIT_MS), (id) => builtOn.add(id));
-          return context('PreToolUse', [...takeMail(s, [], input.visiting), noteRead(s, path, hitsOf(path, now), now, builtOn).note, noteDecisions(s, await decisionHits(s, path, null, false), now)]);
+          return context('PreToolUse', [...takeMail(s, [], input.visiting), noteRead(s, path, hitsOf(path, now, s), now, builtOn).note, noteDecisions(s, await decisionHits(s, path, null, false), now)]);
         }
         if (!edits.length) return null;
         const verdicts = await Promise.all(edits.map((edit) => checkEdit(s, edit, now)));
@@ -2277,14 +2288,14 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
         let planNote: string | undefined;
         if (EDIT_TOOLS.has(tool) && typeof file === 'string' && isPlanFile(file)) {
           try {
-            if (statSync(file).size <= MAX_PLAN_FILE_BYTES) await setPlanText(sessionId, readFileSync(file, 'utf8'));
+            if (statSync(file).size <= MAX_PLAN_FILE_BYTES) await setPlanText(s, readFileSync(file, 'utf8'));
           } catch (error) {
             log(`could not read plan file: ${String(error)}`);
           }
           // Said here, while the plan is still being written, so it is not needed again when the plan is presented.
           if (ownPlan && relay?.connected) {
             const now = serverNow();
-            planNote = notePlan(s, planOverlaps(now), now).note;
+            planNote = notePlan(s, planOverlaps(now, s), now).note;
           }
         } else if (tool === 'TodoWrite') {
           const tasks = tasksFromTodos(input.tool_input?.todos);
@@ -2358,6 +2369,8 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
 
   const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
   const digest = (text: string): string => createHash('sha1').update(text).digest('base64url');
+  /** A session as its plan names it to the other checkouts (`Light.by`): its id stays on this machine. */
+  const planner = (sessionId: string): string => digest(sessionId).slice(0, 12);
 
   /** Whether `path` is where it says, and not somewhere else through a linked file or folder. */
   const isInside = (path: string): boolean => repoRelative(repo, join(repo.root, path)) === path;

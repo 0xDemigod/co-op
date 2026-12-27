@@ -64,6 +64,7 @@ function sanitizePresenceUpdate(raw) {
     const path = text(l.path, LIMITS.maxPathLength);
     if (path.split("/").some((part) => part === "" || part === "." || part === "..")) continue;
     const symbols = (Array.isArray(l.symbols) ? l.symbols : []).slice(0, LIMITS.maxSymbols).map((s) => text(s, LIMITS.maxSymbolLength)).filter(Boolean);
+    const by = validId(l.by);
     lights.push({
       nodeId: text(l.nodeId, LIMITS.maxPathLength) || path,
       path,
@@ -71,7 +72,8 @@ function sanitizePresenceUpdate(raw) {
       areas: (Array.isArray(l.areas) ? l.areas : []).slice(0, LIMITS.maxAreas).map((a) => text(a, LIMITS.maxAreaLength)).filter(Boolean),
       ...symbols.length ? { symbols } : {},
       touchedAt: typeof l.touchedAt === "number" && Number.isFinite(l.touchedAt) ? Math.max(0, l.touchedAt) : 0,
-      ...isCommit(l.commit) ? { commit: l.commit } : {}
+      ...isCommit(l.commit) ? { commit: l.commit } : {},
+      ...by ? { by } : {}
     });
   }
   const builtOn = sanitizeBuiltOn(r.builtOn);
@@ -1278,7 +1280,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.2+04c42c7cd6" : "dev";
+var BUILD = true ? "2.0.2+1d198e8584" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -5098,7 +5100,7 @@ async function runDaemon(repo, origin) {
       if (saved.root !== place || !saved.shared) return;
       for (const item of Array.isArray(saved.sessions) ? saved.sessions.slice(0, 50) : []) {
         if (typeof item.id !== "string" || typeof item.prompt !== "string") continue;
-        sessions.set(item.id, { ...newSessionState(), prompt: item.prompt.slice(0, LIMITS.maxWhatLength), promptAt: Number(item.promptAt) || 0, lastSeen: Number(item.lastSeen) || 0, holds: 0, began: 0 });
+        sessions.set(item.id, { ...newSessionState(), id: item.id, prompt: item.prompt.slice(0, LIMITS.maxWhatLength), promptAt: Number(item.promptAt) || 0, lastSeen: Number(item.lastSeen) || 0, holds: 0, began: 0 });
         if (Array.isArray(item.tasks) && item.tasks.length) lists.set(item.id, new Map(item.tasks));
       }
       for (const [id, tasks] of saved.tasks ?? []) lists.set(id, new Map(tasks));
@@ -5108,7 +5110,7 @@ async function runDaemon(repo, origin) {
         for (const pair of Array.isArray(saved.plan.symbols) ? saved.plan.symbols : []) {
           if (Array.isArray(pair) && typeof pair[0] === "string" && Array.isArray(pair[1])) symbols.set(pair[0], pair[1].filter((name) => typeof name === "string"));
         }
-        ownPlan = { title: plan2.title, text: plan2.text, tasks: plan2.tasks, nodes: plan2.nodes, symbols, begun: new Set(Array.isArray(saved.plan.begun) ? saved.plan.begun : []), at: Number(saved.plan.at) || Date.now(), sessionId: String(saved.plan.sessionId ?? "") };
+        ownPlan = { title: plan2.title, text: plan2.text, tasks: plan2.tasks, nodes: plan2.nodes, symbols, begun: new Set(Array.isArray(saved.plan.begun) ? saved.plan.begun : []), at: Number(saved.plan.at) || Date.now(), sessionId: String(saved.plan.sessionId ?? ""), isSubagent: saved.plan.isSubagent === true };
         if (!saved.tasks && !lists.size) lists.set("", new Map(plan2.tasks.map((task, i) => [String(i + 1), task])));
       }
     } catch {
@@ -5116,7 +5118,7 @@ async function runDaemon(repo, origin) {
   };
   const session = (id) => {
     let s = sessions.get(id);
-    if (!s) sessions.set(id, s = { ...newSessionState(), prompt: "", promptAt: 0, lastSeen: 0, holds: 0, began: Date.now() });
+    if (!s) sessions.set(id, s = { ...newSessionState(), id, prompt: "", promptAt: 0, lastSeen: 0, holds: 0, began: Date.now() });
     s.lastSeen = Date.now();
     return s;
   };
@@ -5202,7 +5204,8 @@ async function runDaemon(repo, origin) {
     const author = sessions.get(ownPlan.sessionId);
     if (!author || Date.now() - author.lastSeen > INTENT_TTL_MS) return [];
     const named3 = ownPlan.symbols;
-    return nodes.filter((node) => !edited.has(node) && !begun.has(node)).map((node) => ({ nodeId: node, path: node, kind: "intent", areas: [], ...named3.has(node) ? { symbols: named3.get(node) } : {}, touchedAt: at }));
+    const by = ownPlan.isSubagent ? void 0 : planner(ownPlan.sessionId);
+    return nodes.filter((node) => !edited.has(node) && !begun.has(node)).map((node) => ({ nodeId: node, path: node, kind: "intent", areas: [], ...named3.has(node) ? { symbols: named3.get(node) } : {}, touchedAt: at, by }));
   };
   const rescan = () => {
     if (!scan) {
@@ -5406,14 +5409,14 @@ ${state2}`;
       void rescan();
     }, RESCAN_DEBOUNCE_MS);
   };
-  const setPlanText = async (sessionId, text2) => {
+  const setPlanText = async ({ id: sessionId, isSubagent }, text2) => {
     const clean = text2.slice(0, LIMITS.maxPlanText);
     const symbols = code?.namedIn(clean) ?? /* @__PURE__ */ new Map();
     const nodes = [.../* @__PURE__ */ new Set([...mentionedFiles(clean, await knownFiles(repo.root)), ...symbols.keys()])].sort().slice(0, LIMITS.maxPlanNodes);
     const open = (tasks2) => tasks2.some((task) => task.status !== "completed");
     if (!open([...lists.get(sessionId)?.values() ?? []])) lists.delete(sessionId);
     const tasks = ownPlan && open(ownPlan.tasks) ? ownPlan.tasks : [];
-    ownPlan = { title: planTitle(clean), text: clean, tasks, nodes, symbols, begun: /* @__PURE__ */ new Set(), at: Date.now(), sessionId };
+    ownPlan = { title: planTitle(clean), text: clean, tasks, nodes, symbols, begun: /* @__PURE__ */ new Set(), at: Date.now(), sessionId, isSubagent };
     remember();
     publishPlan();
     await rescan();
@@ -5517,13 +5520,17 @@ ${state2}`;
         }
       }
     }
-    const planned = peer.lights.filter((l) => l.kind === "intent" && mine.has(l.path) && !noticeIds.has(`intent|${peer.clientId}|${l.path}`)).map((l) => l.path);
+    const by = peer.lights.find((l) => l.kind === "intent")?.by;
+    const about = `intent|${peer.clientId}|${by}|`;
+    const planned = peer.lights.filter((l) => l.kind === "intent" && mine.has(l.path) && !noticeIds.has(about + l.path)).map((l) => l.path);
     if (planned.length > 0) {
-      for (const path of planned) noticeIds.add(`intent|${peer.clientId}|${path}`);
+      for (const path of planned) noticeIds.add(about + path);
       const shown = planned.slice(0, 6).map(safeName).join(", ") + (planned.length > 6 ? ` and ${planned.length - 6} more` : "");
       addNotice(
-        `intent|${peer.clientId}|${planned.length}|${planned.join(",")}`,
-        `coop: ${fromName(peer)} plans to change ${shown}, where you have unmerged changes. Their plan: coop plan ${shellName(peer.user)}`
+        `${about}${planned.length}|${planned.join(",")}`,
+        `coop: ${fromName(peer)} plans to change ${shown}, where you have unmerged changes. Their plan: coop plan ${shellName(peer.user)}`,
+        false,
+        { by }
       );
     }
     noteBuilder(peer);
@@ -5857,7 +5864,7 @@ ${state2}`;
     return !peer || peer.branch !== branch || buildsOn(peer).some((on) => on.clientId === clientId);
   };
   const isBuiltOn = (n) => n.id.startsWith("builder|") ? stack.builders(own.branch).some((item) => n.id.startsWith(`builder|${item.to}|`) && buildsHere(item)) : !n.id.startsWith("taken|") || stack.adopted(own.branch).some((item) => n.id.startsWith(`taken|${item.from}|${item.path}|`));
-  const isNews = (s, n) => !s.seen.has(`notice|${n.id}`) && !(n.tried?.state && s.heard?.get(n.tried.of) === n.tried.state);
+  const isNews = (s, n) => !s.seen.has(`notice|${n.id}`) && !(n.tried?.state && s.heard?.get(n.tried.of) === n.tried.state) && n.by !== planner(s.id);
   const markHeard = (s, some) => {
     for (const n of some) {
       s.seen.add(`notice|${n.id}`);
@@ -5898,12 +5905,12 @@ ${state2}`;
     s.filesTold = [...recent, ...others.map(() => Date.now())];
     const inFull = [...aboutFiles.filter(ownEdit).slice(0, MAX_FILES_TOLD), ...others];
     const counted = new Set(aboutFiles.filter((n) => !inFull.includes(n)));
-    const lines = fresh.filter((n) => !counted.has(n) && (!n.id.startsWith("intent|") || !untold.has(n.id.split("|")[1]))).map(({ text: text2, again }) => {
+    const lines = [...new Set(fresh.filter((n) => !counted.has(n) && (!n.id.startsWith("intent|") || !untold.has(n.id.split("|")[1]))).map(({ text: text2, again }) => {
       if (!again) return text2;
       if (s.toldLast?.get(again.topic) === again.state) return again.text;
       (s.toldLast ??= /* @__PURE__ */ new Map()).set(again.topic, again.state);
       return text2;
-    });
+    }))];
     lines.unshift(...new Set(fresh.flatMap(({ first }) => first ?? [])));
     for (const id of new Set([...counted].map((n) => n.id.split("|")[1] ?? ""))) {
       const theirs = [...counted].filter((n) => n.id.split("|")[1] === id);
@@ -5970,11 +5977,11 @@ ${state2}`;
   };
   const isHere = (light) => light.commit !== void 0 && (ownCommits.commits.includes(light.commit) || made.commits.has(light.commit) || mainCommits.commits.has(light.commit));
   const unmerged2 = () => [...peers.values()].map((peer) => ({ ...peer, lights: peer.lights.filter((light) => !light.commit || !mainCommits.commits.has(light.commit)) }));
-  const hitsOf = (path, now) => {
+  const hitsOf = (path, now, s) => {
     const large = (statSync4(join9(repo.root, path), { throwIfNoEntry: false })?.size ?? 0) > LIMITS.maxCodeBytes;
-    return hitsOn(path, peers.values(), now).filter((hit) => !isHere(hit.light)).map((hit) => large ? { ...hit, peer: { ...hit.peer, code: false } } : hit);
+    return hitsOn(path, peers.values(), now).filter((hit) => !isHere(hit.light) && hit.light.by !== planner(s.id)).map((hit) => large ? { ...hit, peer: { ...hit.peer, code: false } } : hit);
   };
-  const planOverlaps = (now) => (ownPlan?.nodes ?? []).map((node) => ({ path: node, hits: hitsOf(node, now) })).filter((o) => o.hits.length > 0);
+  const planOverlaps = (now, s) => (ownPlan?.nodes ?? []).map((node) => ({ path: node, hits: hitsOf(node, now, s) })).filter((o) => o.hits.length > 0);
   const nearHits = (path, targets) => {
     const relations = code?.relations(path, targets) ?? [];
     if (relations.length === 0) return [];
@@ -6016,7 +6023,7 @@ ${state2}`;
       unknown && Promise.race([freshCommits(), deadline2])
     ]);
     const forecasts = new Map(known);
-    const hits = hitsOf(path, now);
+    const hits = hitsOf(path, now, s);
     await noteLanded([path], deadline2, (id) => builtOn.add(id));
     const editKey = digest(JSON.stringify([tool, call.old_string, call.new_string, call.replace_all, call.content, call.edits]));
     const unchanged = !own.lights.some((light) => light.kind === "edit" && light.path === path);
@@ -6124,10 +6131,10 @@ If it changes what you are about to hand over, deal with it now or say so in you
       }
       case "PreToolUse": {
         if (tool === "ExitPlanMode") {
-          if (typeof input.tool_input?.plan === "string" && input.tool_input.plan.trim()) await setPlanText(sessionId, input.tool_input.plan);
+          if (typeof input.tool_input?.plan === "string" && input.tool_input.plan.trim()) await setPlanText(s, input.tool_input.plan);
           if (!ownPlan || !relay?.connected) return null;
           const now2 = serverNow();
-          const decision = gatePlan(s, planOverlaps(now2), now2);
+          const decision = gatePlan(s, planOverlaps(now2, s), now2);
           return decision.deny ? deny(decision.deny) : null;
         }
         if (edits.length) await firstBoard(FIRST_BOARD_MS, TRIAL_WAIT_MS);
@@ -6137,7 +6144,7 @@ If it changes what you are about to hand over, deal with it now or say so in you
           const builtOn = new Set(within(path).map((on) => on.clientId));
           for (const { peer, light } of sharingOn(path)) prepareTrial(path, peer, light).catch((error) => log(`could not prepare a trial of ${path}: ${String(error)}`));
           await noteLanded([path], sleep2(TRIAL_WAIT_MS), (id) => builtOn.add(id));
-          return context("PreToolUse", [...takeMail(s, [], input.visiting), noteRead(s, path, hitsOf(path, now), now, builtOn).note, noteDecisions(s, await decisionHits(s, path, null, false), now)]);
+          return context("PreToolUse", [...takeMail(s, [], input.visiting), noteRead(s, path, hitsOf(path, now, s), now, builtOn).note, noteDecisions(s, await decisionHits(s, path, null, false), now)]);
         }
         if (!edits.length) return null;
         const verdicts = await Promise.all(edits.map((edit) => checkEdit(s, edit, now)));
@@ -6158,13 +6165,13 @@ If it changes what you are about to hand over, deal with it now or say so in you
         let planNote;
         if (EDIT_TOOLS.has(tool) && typeof file === "string" && isPlanFile(file)) {
           try {
-            if (statSync4(file).size <= MAX_PLAN_FILE_BYTES) await setPlanText(sessionId, readFileSync8(file, "utf8"));
+            if (statSync4(file).size <= MAX_PLAN_FILE_BYTES) await setPlanText(s, readFileSync8(file, "utf8"));
           } catch (error) {
             log(`could not read plan file: ${String(error)}`);
           }
           if (ownPlan && relay?.connected) {
             const now = serverNow();
-            planNote = notePlan(s, planOverlaps(now), now).note;
+            planNote = notePlan(s, planOverlaps(now, s), now).note;
           }
         } else if (tool === "TodoWrite") {
           const tasks = tasksFromTodos(input.tool_input?.todos);
@@ -6225,6 +6232,7 @@ If it changes what you are about to hand over, deal with it now or say so in you
   };
   const sleep2 = (ms) => new Promise((resolve5) => setTimeout(resolve5, ms));
   const digest = (text2) => createHash6("sha1").update(text2).digest("base64url");
+  const planner = (sessionId) => digest(sessionId).slice(0, 12);
   const isInside = (path) => repoRelative(repo, join9(repo.root, path)) === path;
   const readOwn = (path) => {
     const full = join9(repo.root, path);
