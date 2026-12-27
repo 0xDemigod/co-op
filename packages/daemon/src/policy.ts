@@ -605,6 +605,41 @@ export interface BrokenImport {
   follows?: true;
 }
 
+const changedAt = (peer: Presence | undefined, path: string): number => peer?.lights.find((light) => light.kind === 'edit' && light.path === path)?.touchedAt ?? -1;
+
+/**
+ * Of what does not fit several teammates' versions, what can be put right by building on one after the other, in that order: `coop adopt --all`
+ * takes every file a teammate changed, and a file is built on one of them. So of those with the same file, only who changed it last is left (#454).
+ * `pathOf`: the file of theirs to take. `taken`: whose each file is by then.
+ */
+export function followable<T extends { peer: Presence; adoptable?: boolean; apart?: true }>(items: T[], pathOf: (item: T) => string, taken: Map<string, string>): T[] {
+  const latest = new Map<string, Presence>();
+  for (const item of items) {
+    const path = pathOf(item);
+    if (item.adoptable !== false && changedAt(item.peer, path) > changedAt(latest.get(path), path)) latest.set(path, item.peer);
+  }
+  // Whoever also has a file that is to come from another goes after that one.
+  const after = new Map(items.map(({ peer }) => [peer.clientId, [...latest].filter(([path, { clientId }]) => clientId !== peer.clientId && changedAt(peer, path) >= 0).length]));
+  const rank = ({ peer }: T): number => after.get(peer.clientId) as number;
+  return [...items]
+    .sort((a, b) => Number(!!a.apart) - Number(!!b.apart) || rank(a) - rank(b))
+    .filter((item) => {
+      const { clientId, lights } = item.peer;
+      if (item.adoptable === false) return true;
+      if ((taken.get(pathOf(item)) ?? clientId) !== clientId) return false;
+      for (const light of lights) if (light.kind === 'edit' && !taken.has(light.path)) taken.set(light.path, clientId);
+      return true;
+    });
+}
+
+/** The same of names that code here uses. One that only a version left out removed is told all the same, without the command, which would be refused. */
+export function followableImports(hits: BrokenImport[], taken = new Map<string, string>()): BrokenImport[] {
+  const kept = followable(hits, ({ at, source }) => at ?? source, taken);
+  const told = (hit: BrokenImport, name: string): boolean => kept.some((one) => one.adoptable && one.source === hit.source && one.of === hit.of && one.missing.includes(name));
+  const left = hits.filter((hit) => !kept.includes(hit)).map((hit) => ({ ...hit, adoptable: false, missing: hit.missing.filter((name) => !told(hit, name)) }));
+  return [...kept, ...left.filter((hit) => hit.missing.length)];
+}
+
 /** What files on one side use of a source on the other that is not there or not as it was: the files are listed once for each set of names. `whose` and `where`: the owner of the files and of the source. */
 const misfits = (hits: BrokenImport[], whose: string, where: string): string[] => {
   const files = new Map<string, Set<string>>();
@@ -773,6 +808,31 @@ export function holdAbove(session: SessionState, hits: BrokenImport[], unfit: Un
     );
   }
   return lines.join('\n') || undefined;
+}
+
+/**
+ * After `holdAbove`: what does not fit the versions that `followable` left out. git may merge those without a word too, and `coop adopt`
+ * would refuse them (#454). One sentence for each thing, whoever has it, and one way out for all; once per teammate.
+ */
+export function holdLeft(session: SessionState, hits: BrokenImport[], unfit: Unfit[]): string | undefined {
+  const fresh = ({ peer }: { peer: Presence }): boolean => !session.seen.has(`left-stop|${peer.clientId}`);
+  // The latest are the ones named.
+  const names = hits.filter(fresh).sort((a, b) => changedAt(b.peer, b.consumer) - changedAt(a.peer, a.consumer));
+  const files = unfit.filter(fresh);
+  const reasons = new Map<string, Set<string>>();
+  const add = (reason: string, { peer }: { peer: Presence }) => reasons.set(reason, (reasons.get(reason) ?? new Set()).add(fromName(peer)));
+  for (const hit of names) for (const reason of misfits([hit], '\0 unmerged ', 'your')) add(reason, hit);
+  for (const file of files) add(file.whole ? `${safeName(file.path)}, which you changed, is deleted or moved in \0 unmerged version.` : `your ${safeName(file.path)} does not merge with \0 unmerged version.`, file);
+  if (!reasons.size) return undefined;
+  for (const { peer } of [...names, ...files]) session.seen.add(`left-stop|${peer.clientId}`);
+  const whose = (those: string[]): string => those.slice(0, MAX_HITS_SHOWN).map((name) => `${name}'s`).join(', ') + (those.length > MAX_HITS_SHOWN ? ` and ${those.length - MAX_HITS_SHOWN} more teammates'` : '');
+  const users = [...new Set([...names, ...files].map(({ peer }) => peer.user))];
+  const ways = [names.length ? 'keep what theirs uses as well, its import in that file included' : '', files.length ? 'make yours fit theirs too (coop merge-check <file> shows both sides)' : ''].filter(Boolean).join(', and ');
+  return (
+    `coop: you are about to finish, and ${[...reasons].map(([reason, those]) => reason.replace('\0', () => whose([...those]))).join(' ')} ` +
+    `One file is built on one teammate, so theirs cannot be taken as well: ${ways}, or tell your user which branch has to follow the other, and settle it with ` +
+    (users.length > 1 ? 'them (coop msg send <user> "...").' : `${users[0]} (coop msg send ${shellName(users[0] as string)} "...").`)
+  );
 }
 
 /** By the usual names: a folder of tests, `test_x.py`, `x_test.go`, `x.spec.ts`, `XTest.java`. */
