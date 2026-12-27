@@ -694,6 +694,7 @@ async function mergeCheck(args: string[]): Promise<void> {
     }
   }
   if (r.clean) lines.push(`and ${r.clean} more merge cleanly`);
+  lines.push(...new Set(r.files.flatMap(({ first }) => (first ? ['', first] : []))));
   if (conflicting) lines.push('', `${MERGE_RULE} Move your change off their lines, or copy theirs exactly where you need the same thing; then run this again.`);
   if (mains) lines.push('', "Where it says main's, the conflict is not with your change: it is between main and their version, and theirs to solve when they merge main. Leave main's lines as they are, since copying theirs would undo that work.");
   if (taken) lines.push('', 'Where it says "as you took it", the conflict is not with your change: it is between the version you took and theirs. Leave those lines as they are, since copying theirs would undo that work, and say in your final answer that the two conflict there.');
