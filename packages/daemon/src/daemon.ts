@@ -9,7 +9,7 @@
  */
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -47,6 +47,7 @@ import {
   headMark,
   headMoves,
   branchNow,
+  attributesOf,
   branchOnDisk,
   cameFrom,
   changedFiles,
@@ -81,6 +82,7 @@ import {
   mergeAttribute,
   merging,
   readTogether,
+  rebasedBranch,
   repoKey,
   resolveCommit,
   roomFor,
@@ -1098,6 +1100,20 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     const index = statSync(join(repo.gitDir, 'index'), { throwIfNoEntry: false });
     return [index?.ino, index?.mtimeMs, index?.size].join();
   };
+  /**
+   * Whether git may be writing the files: those on disk can be of two branches then. Its lock is empty until they are written:
+   * one with the index in it is of a commit that waits for its message or its hooks. A git that a hook runs has a lock of its own, `index.lock.lock`.
+   * shortcut: an empty lock older than a minute counts as left behind by a git that ended, raise it if a checkout that takes longer is met.
+   */
+  const gitWrites = (): boolean =>
+    readdirSync(repo.gitDir).some((name) => {
+      const lock = /index.*\.lock$/.test(name) && statSync(join(repo.gitDir, name), { throwIfNoEntry: false });
+      return lock && lock.size === 0 && Date.now() - lock.mtimeMs < 60_000;
+    });
+  /** While this stays, so does what git says of a filter on these files; null while git may be writing them. A sparse checkout can have the rules in the index alone. */
+  const rulesOf = (paths: string[]): string | null =>
+    gitWrites() ? null : `${attributesOf(repo.root, paths)}|${existsSync(join(repo.gitDir, 'info', 'sparse-checkout')) ? indexStamp() : ''}`;
+  let lookAgain: NodeJS.Timeout | null = null;
   /** Asked at every scan: git's other signs that nothing changed are the same after `git sparse-checkout set`, which writes the index. */
   const findHidden = async (paths: string[]): Promise<void> => {
     const missing = [...new Set(paths)].filter((path) => !existsSync(join(repo.root, path))).sort();
@@ -1114,7 +1130,14 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
 
   const readCommits = async (fork: string | null, at: string | null): Promise<void> => {
     const range = `${fork}..${at}`;
-    if (range !== ownCommits.range) ownCommits = { range, ...(fork && at && fork !== at ? await branchCommits(repo.root, fork, at) : { commits: [], last: new Map() }) };
+    const branch = branchOnDisk(repo.gitDir);
+    // The end of a rebase moves the branch, and leaves HEAD at the same commit.
+    const tip = `${rebasedBranch(repo.gitDir)}|${branch}@${at}`;
+    // Both or neither: beside this branch's commits, one made on the branch that was left would pass for one that was replaced.
+    [ownCommits, made] = await Promise.all([
+      range === ownCommits.range ? ownCommits : fork && at && fork !== at ? branchCommits(repo.root, fork, at).then((read) => ({ range, ...read })) : { range, commits: [], last: new Map() },
+      tip === made.at ? made : commitsMade(repo.root, branch, fork).then((commits) => ({ at: tip, commits })),
+    ]);
     if (fork !== mainCommits.fork) mainCommits = { fork, commits: fork ? await commitsUpTo(repo.root, fork) : new Set() };
   };
   let readingCommits: Promise<string | null> | null = null;
@@ -1193,8 +1216,6 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
       ownFork = fork;
       ownMain = trunk?.ref ?? null;
       await readCommits(fork, at);
-      const tip = `${rebasing ?? branch}@${at}`;
-      if (made.at !== tip) made = { at: tip, commits: await commitsMade(repo.root, branch, fork) };
       // Nothing changed since the last scan, by git's own signs: neither did the differences.
       const key = `${base}\n${trunk?.tip}\n${state}`;
       const known = diffed?.key === key ? diffed : null;
@@ -1243,6 +1264,8 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
           }
         }
       }
+      const watched = [...files, ...(ownPlan?.nodes ?? [])];
+      const rules = rulesOf(watched);
       const symbols = new Map<string, string[]>();
       if (code) {
         // A commit, a pull or a branch switch changes files that are not in the diff: look at everything again.
@@ -1308,9 +1331,21 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
       // Of a file with a git filter only the path is told. Asked only of names neither on the board nor held back already: a scan is to cost little.
       const named = ({ path, symbols }: Light): string => `${path}\0${symbols}`;
       const told = new Set([...own.lights.map(named), ...heldBack]);
-      const filtered = await withFilter(repo.root, lights.filter((light) => light.symbols && !told.has(named(light))).map(({ path }) => path));
-      heldBack = new Set(lights.filter((light) => filtered.includes(light.path) || heldBack.has(named(light))).map(named));
+      const fresh = lights.filter((light) => light.symbols && !told.has(named(light)));
+      const filtered = await withFilter(repo.root, fresh.map(({ path }) => path));
+      heldBack = new Set(lights.filter((light) => filtered?.includes(light.path) || heldBack.has(named(light))).map(named));
       for (const light of lights) if (heldBack.has(named(light))) delete light.symbols;
+      // The names may be of another branch than the one git answered for, or of a new file that is being taken away.
+      const changing = rules === null || rulesOf(watched) !== rules;
+      const unsettled = fresh.filter(({ path }) => changing || (!existsSync(join(repo.root, path)) && untracked.includes(path)));
+      // Not known either when git failed: asked again at the next look.
+      for (const light of filtered ? unsettled : fresh) delete light.symbols;
+      if (unsettled.length) {
+        lookAgain ??= setTimeout(() => {
+          lookAgain = null;
+          void rescan();
+        }, 1_000);
+      }
       const switched = branch !== own.branch;
       own = { branch, rebasing, lights: lights.slice(0, LIMITS.maxLights) };
       scannedAt = started;
@@ -1346,7 +1381,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
   const setPlanText = async ({ id: sessionId, isSubagent }: LocalSession, text: string, file: unknown): Promise<void> => {
     const at = typeof file === 'string' ? findRepo(file) : null;
     const name = at && repoRelative(at, file as string);
-    if (name && (await withFilter(at.root, [name])).length) return;
+    if (name && (await withFilter(at.root, [name]))?.length !== 0) return;
     const clean = text.slice(0, LIMITS.maxPlanText);
     // Files the plan names, plus the files of the declarations it names in code spans.
     const symbols = code?.namedIn(clean) ?? new Map<string, string[]>();
@@ -2290,7 +2325,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
         if (tool === 'ExitPlanMode') {
           // Some versions pass the plan in the call; others only write it to the plan file (captured below).
           if (typeof input.tool_input?.plan === 'string' && input.tool_input.plan.trim()) await setPlanText(s, input.tool_input.plan, input.tool_input.planFilePath);
-          if (!ownPlan || !relay?.connected) return null;
+          if (ownPlan?.sessionId !== sessionId || !relay?.connected) return null;
           const now = serverNow();
           const decision = gatePlan(s, planOverlaps(now, s), now);
           return decision.deny ? deny(decision.deny) : null;
@@ -2331,7 +2366,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
             log(`could not read plan file: ${String(error)}`);
           }
           // Said here, while the plan is still being written, so it is not needed again when the plan is presented.
-          if (ownPlan && relay?.connected) {
+          if (ownPlan?.sessionId === sessionId && relay?.connected) {
             const now = serverNow();
             planNote = notePlan(s, planOverlaps(now, s), now).note;
           }
@@ -2442,7 +2477,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
    * for files this checkout has changed against main: never the rest of the
    * repository, never a file whose name says it holds secrets.
    */
-  const answerCode = async (from: string, user: string, request: CodeRequest): Promise<void> => {
+  const answerCode = async (from: string, user: string, request: CodeRequest, again = false): Promise<void> => {
     const blank: CodeReply = { id: request.id, ok: false, error: '', path: request.path, symbol: request.symbol, status: 'modified', base: '', text: '', lines: null, truncated: false };
     const send = (answer: Partial<CodeReply>): void => {
       relay?.send({ t: 'code-reply', to: from, ...blank, ...answer });
@@ -2454,16 +2489,20 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     if (!config?.shareCode) return send({ error: `${me} has not switched on code sharing for their checkout` });
     if (!own.lights.some((light) => light.kind === 'edit' && light.path === request.path)) return send({ error: `${me} has no unmerged change to ${request.path}` });
     if (secretFile(request.path)) return send({ error: `${request.path} looks like it holds secrets: coop never sends it` });
-    const onDisk = readOwn(request.path);
+    const [rules, onDisk] = [rulesOf([request.path]), readOwn(request.path)];
     if ('error' in onDisk) return send({ error: `${me}'s ${request.path} is ${onDisk.error}` });
     const emptied = justEmptied(request.path, onDisk);
     // What is built on needs the base of this very moment. Of a file that is not on disk git has nothing to say but whether it is in conflict (#327).
     const [ignored, unmerged, fork, filtered] = await Promise.all([onDisk.text !== null && isIgnored(repo.root, request.path), isUnmerged(repo.root, request.path), request.want === 'adopt' ? baseCommit(repo.root) : freshCommits(), withFilter(repo.root, [request.path])]);
-    if (ignored === null) return send({ error: `git cannot tell whether ${me}'s ${request.path} is ignored` });
+    if (ignored === null || !filtered) return send({ error: `git cannot tell whether ${me}'s ${request.path} is ignored, or has a filter` });
     // Taken out of git and still on disk: to the branch it is deleted, and what is on disk stays here.
     const disk = ignored ? { text: null } : onDisk;
     // An older checkout knows by the last words that asking again is of no use: without the path, no limit cuts them off.
     if (disk.text !== null && filtered.length) return send({ error: `${FILTERED}${me}'s version: coop never sends it, to coop it is a binary file` });
+    // It was saved since it was read, or another branch checked out, and git may have answered for that one: read once more, as it is now.
+    if (rules === null || rulesOf([request.path]) !== rules || textOf(readOwn(request.path)) !== textOf(onDisk)) {
+      return again ? send({ error: `${me}'s ${request.path} was being written: try again in a moment` }) : rescan().then(() => answerCode(from, user, request, true));
+    }
     // On disk it holds conflict markers, or half of each side: nobody's version.
     if (unmerged) return send({ error: `${me} is resolving merge conflicts in ${request.path}: there is no version of it to read or build on until that is done` });
     const base = fork ?? '';
@@ -2649,9 +2688,9 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
   const theirVersion = async (peer: Presence, light: Light): Promise<CodeReply> => {
     const key = `${peer.clientId}|${light.path}`;
     const kept = theirVersions.get(key);
-    // A checkout can leave the file as it was, on a branch that has what the last one did not, or on a newer main (#409: asked at each commit only once a conflict was told). On a detached HEAD nothing was looked for.
+    // A checkout can leave the file as it was, on a branch that has what the last one did not, or on a newer main (#409: asked at each commit only once a conflict was told). On a detached HEAD nothing was looked for. The next commit or branch may not have the line that gives the file a filter.
     const on = `${peer.branch}|${light.commit}|${peer.commits?.[0]}`;
-    const same = kept?.touchedAt === light.touchedAt && (kept.reply.apart || toldTrial.has(key) ? kept.on === on : !isDetached(kept.on) || isDetached(peer.branch));
+    const same = kept?.touchedAt === light.touchedAt && (kept.reply.apart || toldTrial.has(key) || kept.reply.error.includes(FILTERED) ? kept.on === on : !isDetached(kept.on) || isDetached(peer.branch));
     // A refusal holds for a while only: `git add` ends a merge conflict and leaves the file, and its light, as they were.
     if (same && (kept.reply.ok || NEVER_SENT.test(kept.reply.error) || Date.now() - kept.at < REFUSAL_MS)) return kept.reply;
     // The edit that follows a read joins the request the read started, instead of asking again.

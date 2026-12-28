@@ -1,6 +1,6 @@
 // The call that starts the daemon comes before the relay's board (#201): an edit or `coop adopt` waits for it, for a moment and only then.
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -39,7 +39,9 @@ async function start(t, port, delay, slow = 0, more = {}) {
   // As on a slow machine: each git takes that much longer.
   const bin = join(world.dir, 'bin');
   mkdirSync(bin);
-  const slowGit = (seconds, only = '') => writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *"${only}"*) sleep ${seconds};; esac\nPATH="\${PATH#*:}" exec git "$@"\n`);
+  /** A git that does `first` before what it is asked, where that has `only` in it. */
+  const gitWith = (first, only = '') => writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *"${only}"*) ${first};; esac\nPATH="\${PATH#*:}" exec git "$@"\n`);
+  const slowGit = (seconds, only) => gitWith(`sleep ${seconds}`, only);
   slowGit(slow);
   chmodSync(join(bin, 'git'), 0o755);
   const alice = developer('alice', world.clones.alice, await proxy(t, port ?? relay.port, delay), 'tok', { ...env, ...(slow ? { PATH: `${bin}:${process.env.PATH}` } : {}), ...more });
@@ -52,7 +54,7 @@ async function start(t, port, delay, slow = 0, more = {}) {
   await bob.hook('SessionStart');
   writeFileSync(join(bob.clone, FILE), TEXT.replace('const a = 1;', 'const a = 2;'));
   await waitFor(async () => (await bob.who()).connected && (await bob.who()).own.length === 1, { what: 'bob on the board' });
-  return { alice, bob, slowGit };
+  return { alice, bob, gitWith, slowGit };
 }
 
 test('the first edit after the daemon starts is tried against a board that takes a moment to come', async (t) => {
@@ -166,4 +168,153 @@ test('a conflict is told also when git takes a second to say which files have a 
   slowGit(1, ' check-attr ');
   writeFileSync(join(alice.clone, FILE), TEXT.replace('const a = 1;', 'const a = 3;'));
   await waitFor(async () => /would not merge with bob's/.test((await alice.hook('PostToolUse', { tool: 'Bash' })).json?.hookSpecificOutput?.additionalContext), { what: 'alice to hear of the conflict' });
+});
+
+test('a file with a filter on one branch only is taken for what it is on each, also when the branch changes while git is asked', { skip: process.platform === 'win32' }, async (t) => {
+  const { alice, bob, gitWith, slowGit } = await start(t, undefined, 0, 0.01);
+  const [held, lock] = [join(alice.clone, 'src/held.ts'), join(alice.clone, '.git/index.lock')];
+  writeFileSync(join(alice.clone, '.gitattributes'), 'src/held.ts filter=mask\n');
+  writeFileSync(held, 'export const one = 1;\n');
+  await git(alice.clone, 'add', '-A');
+  await git(alice.clone, 'commit', '-qm', 'held');
+  await waitFor(async () => (await alice.who()).graph.indexed === 2 && (await bob.who()).peers[0]?.lights.length === 2, { what: "the code graph, and alice's files on bob's board" });
+  const asked = ' --stdin filter ';
+  const show = async () => {
+    const { stdout, stderr } = await bob.coop('show', 'src/held.ts', '--from', 'alice');
+    assert.doesNotMatch(stdout, /one/);
+    return stderr;
+  };
+  assert.match(await show(), /a git filter .* applies to/);
+  // git is still writing the files: the index is the one of the branch that is being left.
+  gitWith(`: > '${lock}'; echo > '${join(alice.clone, '.gitattributes')}'`, asked);
+  assert.match(await show(), /a git filter .* applies to/);
+  slowGit(0);
+  rmSync(lock);
+  // It ends while git is asked, and the file on disk is the same: only its .gitattributes tells.
+  const [attributes, once] = [join(alice.clone, '.gitattributes'), join(alice.clone, '../once')];
+  gitWith(`if [ -e '${once}' ]; then echo 'src/held.ts filter=mask' > '${attributes}'; else : > '${once}'; echo > '${attributes}'; fi`, asked);
+  assert.match(await show(), /a git filter .* applies to/);
+  slowGit(0);
+  await git(alice.clone, 'checkout', '-q', '.');
+  // In a sparse checkout that one can be in the index alone.
+  await git(alice.clone, 'sparse-checkout', 'set', '--no-cone', '/*', '!.gitattributes');
+  const index = join(alice.clone, '.git/index');
+  writeFileSync(`${index}.with`, readFileSync(index));
+  await git(alice.clone, 'update-index', '--force-remove', '.gitattributes');
+  writeFileSync(`${index}.without`, readFileSync(index));
+  writeFileSync(index, readFileSync(`${index}.with`));
+  rmSync(once);
+  gitWith(`if [ -e '${once}' ]; then cp '${index}.with' '${index}'; else : > '${once}'; cp '${index}.without' '${index}'; fi`, asked);
+  assert.match(await show(), /a git filter .* applies to/);
+  slowGit(0);
+  await git(alice.clone, 'sparse-checkout', 'disable');
+  // It is done before git answers.
+  const leave = `git -C '${alice.clone}' switch -qf main`;
+  gitWith(leave, asked);
+  assert.match(await show(), /no unmerged change/);
+  slowGit(0);
+  await git(alice.clone, 'switch', '-q', 'feat/alice');
+  await alice.who();
+  gitWith(leave, asked);
+  writeFileSync(held, 'export const one = 1;\nexport const two = 2;\n');
+  assert.deepEqual((await alice.who()).own.filter((light) => light.symbols), []);
+});
+
+test('when git fails to say which files have a filter, it is asked again', { skip: process.platform === 'win32' }, async (t) => {
+  const { alice, bob, gitWith, slowGit } = await start(t, undefined, 0, 0.01);
+  await waitFor(async () => (await alice.who()).graph.indexed === 1, { what: 'the code graph' });
+  gitWith('exit 128', ' --stdin filter ');
+  writeFileSync(join(alice.clone, FILE), TEXT.replace('const a = 1;', 'const a = 3;'));
+  const names = async () => (await alice.who()).own[0].symbols;
+  assert.equal(await names(), undefined);
+  await waitFor(async () => (await bob.who()).peers[0]?.lights.length === 1, { what: "alice's change" });
+  let heard = (await bob.hook('PostToolUse', { tool: 'Edit', file: FILE })).stdout;
+  slowGit(0);
+  assert.deepEqual(await names(), ['a']);
+  await waitFor(async () => /would not merge with alice's/.test((heard += (await bob.hook('PostToolUse', { tool: 'Bash' })).stdout)), { what: 'bob to hear of the conflict' });
+  assert.doesNotMatch(heard, /git filter/);
+});
+
+test('while git writes the files, a version and new names wait, and come without a new change', async (t) => {
+  const { alice, bob } = await start(t, undefined, 0);
+  const lock = join(alice.clone, '.git/index.lock');
+  const change = (from, to) => writeFileSync(join(alice.clone, FILE), readFileSync(join(alice.clone, FILE), 'utf8').replace(from, to));
+  const names = async () => (await alice.who()).own[0]?.symbols;
+  const show = () => bob.coop('show', FILE, '--from', 'alice');
+  await waitFor(async () => (await alice.who()).graph.indexed === 1, { what: 'the code graph' });
+  writeFileSync(lock, '');
+  change('const a = 1;', 'const a = 3;');
+  assert.equal(await names(), undefined);
+  await waitFor(async () => (await bob.who()).peers[0]?.lights.length === 1, { what: "alice's change" });
+  assert.match((await show()).stderr, /was being written: try again in a moment/);
+  let heard = (await bob.hook('PostToolUse', { tool: 'Edit', file: FILE })).stdout;
+  assert.doesNotMatch(heard, /would not merge/);
+  rmSync(lock);
+  await waitFor(async () => (await bob.who()).peers[0].lights[0].symbols?.join() === 'a', { timeoutMs: 10_000, what: 'the names' });
+  await waitFor(async () => /would not merge with alice's/.test((heard += (await bob.hook('PostToolUse', { tool: 'Bash' })).stdout)), { what: 'bob to hear of the conflict' });
+  // Left behind by a git that ended.
+  writeFileSync(lock, '');
+  utimesSync(lock, new Date(0), new Date(0));
+  change('const b = 1;', 'const b = 3;');
+  assert.deepEqual(await names(), ['a', 'b']);
+  assert.match((await show()).stdout, /const b = 3;/);
+});
+
+test('a commit that waits for its hook holds back neither a version nor new names', async (t) => {
+  const { alice, bob } = await start(t, undefined, 0);
+  const [lock, hook, go] = [join(alice.clone, '.git/index.lock'), join(alice.clone, '.git/hooks/pre-commit'), join(alice.clone, '../go')];
+  const names = async () => (await alice.who()).own[0]?.symbols;
+  const show = () => bob.coop('show', FILE, '--from', 'alice').then(({ stdout, stderr }) => stdout + stderr);
+  await waitFor(async () => (await alice.who()).graph.indexed === 1, { what: 'the code graph' });
+  mkdirSync(join(hook, '..'), { recursive: true });
+  writeFileSync(hook, '#!/bin/sh\nwhile [ ! -e ../go ]; do sleep 0.05; done\n');
+  chmodSync(hook, 0o755);
+  const changed = TEXT.replace('const a = 1;', 'const a = 3;');
+  writeFileSync(join(alice.clone, FILE), changed);
+  const committed = git(alice.clone, 'commit', '-qam', 'work');
+  await waitFor(() => statSync(lock, { throwIfNoEntry: false })?.size, { what: 'the hook of the commit' });
+  try {
+    assert.deepEqual(await names(), ['a']);
+    assert.match(await show(), /const a = 3;/);
+    // Changed under the lock, as by a hook that formats the files.
+    writeFileSync(join(alice.clone, FILE), changed.replace('const b = 1;', 'const b = 3;'));
+    assert.deepEqual(await names(), ['a', 'b']);
+    assert.match(await show(), /const b = 3;/);
+    // The hook runs a git that writes the files.
+    writeFileSync(`${lock}.lock`, '');
+    assert.match(await show(), /was being written: try again in a moment/);
+    rmSync(`${lock}.lock`);
+    assert.match(await show(), /const b = 3;/);
+  } finally {
+    writeFileSync(go, '');
+    await committed;
+  }
+});
+
+test('names come with the look during which git wrote the index; where the rules changed, or the file went, they wait for the next', { skip: process.platform === 'win32' }, async (t) => {
+  const { alice, bob, gitWith, slowGit } = await start(t, undefined, 0, 0.01);
+  const [asked, added] = [' --stdin filter ', join(alice.clone, 'src/new.ts')];
+  const names = async (path = FILE) => (await alice.who()).own.find((light) => light.path === path)?.symbols;
+  await waitFor(async () => (await alice.who()).graph.indexed === 1, { what: 'the code graph' });
+  writeFileSync(join(alice.clone, FILE), TEXT.replace('const a = 1;', 'const a = 3;'));
+  gitWith(`git -C '${alice.clone}' add -A`, asked);
+  assert.deepEqual(await names(), ['a']);
+  writeFileSync(added, 'export const one = 1;\n');
+  gitWith(`rm -f '${added}'`, asked);
+  assert.equal(await names('src/new.ts'), undefined);
+  writeFileSync(join(alice.clone, FILE), TEXT.replace('const b = 1;', 'const b = 3;'));
+  gitWith(`echo >> '${join(alice.clone, '.gitattributes')}'`, asked);
+  assert.equal(await names(), undefined);
+  slowGit(0);
+  // Before the look that comes every 20 seconds.
+  await waitFor(async () => (await bob.who()).peers[0]?.lights.find((light) => light.path === FILE)?.symbols?.join() === 'b', { timeoutMs: 10_000, what: 'the names' });
+});
+
+test('a version saved while it is asked for is read again', { skip: process.platform === 'win32' }, async (t) => {
+  const { alice, bob, gitWith } = await start(t, undefined, 0, 0.01);
+  const [file, saved] = [join(alice.clone, FILE), join(alice.clone, '../saved')];
+  writeFileSync(file, TEXT.replace('const a = 1;', 'const a = 3;'));
+  await waitFor(async () => (await alice.who()).own.length === 1 && (await bob.who()).peers[0]?.lights.length === 1, { what: "alice's change" });
+  gitWith(`[ -e '${saved}' ] || { : > '${saved}'; echo '// saved' >> '${file}'; }`, ' --unmerged ');
+  assert.match((await bob.coop('show', FILE, '--from', 'alice')).stdout, /const a = 3;[^]*\/\/ saved/);
 });

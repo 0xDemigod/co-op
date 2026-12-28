@@ -1,6 +1,6 @@
 import { execFile, type ExecFileException, type ExecFileOptions, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { LIMITS } from '@coop/protocol';
@@ -160,7 +160,7 @@ export interface TreeStatus {
 }
 
 /** The branch that a rebase under way will move when it ends; null when there is none. */
-function rebasedBranch(gitDir: string): string | null {
+export function rebasedBranch(gitDir: string): string | null {
   for (const dir of ['rebase-merge', 'rebase-apply']) {
     try {
       const name = /^refs\/heads\/(.+)$/m.exec(readFileSync(join(gitDir, dir, 'head-name'), 'utf8'))?.[1];
@@ -172,10 +172,19 @@ function rebasedBranch(gitDir: string): string | null {
   return null;
 }
 
+/** What git said of HEAD in a repository in the reftable format, and the state of its references then. */
+let headAsked = { at: '', name: '' };
+
 /** The branch that .git says is checked out at this moment, or being rebased, without asking git; '' when there is none. */
 export function branchOnDisk(gitDir: string): string {
   try {
-    return rebasedBranch(gitDir) ?? /^ref: refs\/heads\/(.+)$/m.exec(readFileSync(join(gitDir, 'HEAD'), 'utf8'))?.[1] ?? '';
+    const name = rebasedBranch(gitDir) ?? /^ref: refs\/heads\/(.+)$/m.exec(readFileSync(join(gitDir, 'HEAD'), 'utf8'))?.[1] ?? '';
+    // What the file says in the reftable format, where only git can read the branch: asked once for each change of a reference.
+    if (name !== '.invalid') return name;
+    const { ino, mtimeMs } = statSync(join(gitDir, 'reftable', 'tables.list'));
+    const at = `${gitDir}|${ino}|${mtimeMs}`;
+    if (headAsked.at !== at) headAsked = { at, name: spawnSync(program, ['--git-dir', gitDir, 'symbolic-ref', '--quiet', 'HEAD'], { encoding: 'utf8', windowsHide: true, timeout: 5_000 }).stdout.trim().replace(/^refs\/heads\//, '') };
+    return headAsked.name;
   } catch {
     return '';
   }
@@ -865,7 +874,7 @@ const filtered = new Map<string, Promise<boolean>>();
 export async function checkedOutAt(root: string, commit: string, path: string): Promise<string | null> {
   const key = `${root}|${path}`;
   let filter = filtered.get(key);
-  if (!filter) filtered.set(key, (filter = withFilter(root, [path]).then((found) => found.length > 0)));
+  if (!filter) filtered.set(key, (filter = withFilter(root, [path]).then((found) => found?.length !== 0)));
   const [stored, hasFilter] = await Promise.all([fileAt(root, commit, path), filter]);
   if (stored === null || !hasFilter) return stored;
   const written = await tryGit(root, ['cat-file', '--filters', `${commit}:${path}`]);
@@ -875,12 +884,32 @@ export async function checkedOutAt(root: string, commit: string, path: string): 
 /**
  * Of these files, those with a git filter: it keeps them in another form than on disk (encrypted, in LFS, without something it takes out).
  * The filter is not run to see whether it changes this one. git reads the attributes from the index too, where a sparse checkout has none on disk.
+ * Null when git does not say. While it writes the files, as at a switch of branch, those on disk are of two branches: the index, still as it was, is asked as well.
  */
-export async function withFilter(root: string, paths: string[]): Promise<string[]> {
+export async function withFilter(root: string, paths: string[]): Promise<string[] | null> {
   if (!paths.length) return [];
-  const said = (await gitResult(root, ['check-attr', '-z', '--stdin', 'filter'], { input: paths.map((path) => `${path}\0`).join('') })).stdout.split('\0');
-  // Not told, it counts as one.
-  return paths.filter((_, i) => !/^un(set|specified)$/.test(said[3 * i + 2] ?? ''));
+  const ask = async (...where: string[]): Promise<string[] | null> => {
+    const { code, stdout } = await gitResult(root, ['check-attr', '-z', '--stdin', ...where, 'filter'], { input: paths.map((path) => `${path}\0`).join('') });
+    const said = stdout.split('\0');
+    return code ? null : paths.filter((_, i) => !/^un(set|specified)$/.test(said[3 * i + 2] ?? ''));
+  };
+  const found = await ask();
+  if (!existsSync(join(findRepo(root)?.gitDir ?? root, 'index.lock'))) return found;
+  const before = await ask('--cached');
+  return found && before && [...found, ...before];
+}
+
+/** The state of the .gitattributes that count for these files: while it stays, so does what git says of them. */
+export function attributesOf(root: string, paths: string[]): string {
+  const folders = new Set(paths.flatMap((path) => path.split('/').map((_, i, parts) => parts.slice(0, i).join('/'))));
+  return [...folders].map((folder) => {
+    try {
+      const stat = lstatSync(join(root, folder, '.gitattributes'), { throwIfNoEntry: false });
+      return stat ? `${stat.ino}:${stat.ctimeMs}:${stat.size}` : '';
+    } catch {
+      return ''; // A folder that may not be read: git reads none there either.
+    }
+  }).join('|');
 }
 
 /** What .gitattributes says of merging a file, by `root|path`, for as long as those that count for it are as they were (`state`). */
@@ -888,10 +917,7 @@ const mergeAttributes = new Map<string, { state: string; value: Promise<string> 
 
 /** The `merge` attribute of a file: `union`, `unset` (`-merge` and `binary`: git merges no line of it), `unspecified`, or a driver's name. */
 export async function mergeAttribute(root: string, path: string): Promise<string> {
-  const state = path.split('/').map((_, i, parts) => {
-    const stat = statSync(join(root, ...parts.slice(0, i), '.gitattributes'), { throwIfNoEntry: false });
-    return stat ? `${stat.mtimeMs}:${stat.size}` : '';
-  }).join('|');
+  const state = attributesOf(root, [path]);
   const key = `${root}|${path}`;
   let known = mergeAttributes.get(key);
   if (known?.state !== state) mergeAttributes.set(key, (known = { state, value: tryGit(root, ['check-attr', '-z', 'merge', '--', path]).then((out) => out?.split('\0')[2] ?? '') }));
