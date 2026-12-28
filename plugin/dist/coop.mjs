@@ -1288,7 +1288,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.2+56ba097c5a" : "dev";
+var BUILD = true ? "2.0.2+64b038e5e6" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -1773,11 +1773,14 @@ async function mergeFile(mine, base, theirs, flags = []) {
 }
 var underWay = /* @__PURE__ */ new Map();
 process.on("exit", () => {
-  for (const [dir, git2] of underWay) {
-    try {
-      git2.abort();
-      rmSync2(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    } catch {
+  for (const wait of underWay.size ? [0, 50] : []) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    for (const [dir, git2] of underWay) {
+      try {
+        git2.abort();
+        rmSync2(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+      }
     }
   }
 });
