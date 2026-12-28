@@ -131,6 +131,7 @@ import {
   fromName,
   personName,
   quoted,
+  restackLanded,
   safeName,
   sameName,
   shellName,
@@ -1467,7 +1468,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
         triedAt.delete(key);
         // Taken back, landed, or committed and the worktree removed: their board looks the same, and only the first is all good news.
         if (told.count > 0 && told.branch === peer.branch && mine.has(path)) {
-          addNotice(`trial|${key}|${++trialSeq}`, `coop: ${peer.user}'s checkout on ${peer.branch} no longer has unmerged changes to ${path}, which yours conflicted with. That conflict is gone, unless they went to main or are still committed on that branch: then your branch meets it at the merge.`, false, { tried: { of: `${told.on}|${key}`, state: '' } });
+          addNotice(`trial|${key}|${++trialSeq}`, `coop: ${peer.user}'s checkout on ${peer.branch} no longer has the changes to ${path} that yours conflicted with. That conflict is gone, unless they went to main or are still committed on that branch: then your branch meets it at the merge.`, false, { tried: { of: `${told.on}|${key}`, state: '' } });
         }
       }
     }
@@ -4651,7 +4652,7 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
     if (merging(repo.root).length) return refuse(duringMerge(branch) + restackInstead('merge'));
     const users = [...new Set(known.map((item) => item.user))];
     // Said of work that is not there, it would take that work out of this branch.
-    if (force && !whose && users.length > 1) return refuse(`say whose work landed in another shape: coop restack --landed ${users.map(shellName).join(' | ')}`);
+    if (force && !whose && users.length > 1) return refuse(`say whose work landed in another shape: ${restackLanded(onto)} ${users.map(shellName).join(' | ')}`);
     if (whose && !users.some((user) => user.toLowerCase() === whose.toLowerCase())) return refuse(`this branch shares no unmerged work with ${whose}: ${users.join(', ')}`);
     // A name git could take for an option is not a ref.
     if (onto.startsWith('-')) return refuse(`${onto} is not a ref`);
