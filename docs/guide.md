@@ -14,7 +14,7 @@ Git keeps two developers isolated until the pull request: their agents find out 
 | see who is doing what | [The live view](#the-live-view), [commands](#commands) |
 | merge a branch that was built on a teammate's | [Merging the two branches](#merging-the-two-branches), [what to know before relying on it](#what-to-know-before-relying-on-it) |
 | know what leaves your machine | [What leaves your machine](#what-leaves-your-machine), [security model](#security-model), [for whoever approves it](#for-whoever-approves-it) |
-| switch something off, or be asked first | [Settings](#settings), [which coop commands an agent may run](#which-coop-commands-an-agent-may-run) |
+| switch something off, or be asked first | [Settings](#settings), [all of it, for a while or in one repository](#to-switch-it-off-for-a-while-or-in-one-repository), [which coop commands an agent may run](#which-coop-commands-an-agent-may-run) |
 | update it, go back, or remove it | [Updating, going back and removing](#updating-going-back-and-removing) |
 | run the relay | [as a service](#the-relay-as-a-service), [in a container](#the-relay-in-a-container), [with TLS](#tls), [its backup](#backup), [who may use it](#inviting-and-removing-people) |
 
@@ -233,13 +233,29 @@ claude plugin install coop@coop --config share_code=true
 
 Leave out `--config share_code=true` if you do not share your code. Then run `/plugin configure coop@coop`. You stay on that version until you remove the marketplace and add `LeoBernazzoli/co-op` again.
 
-**What is left after you remove it:**
+#### To switch it off for a while, or in one repository
 
-- **Claude Code:** `~/.claude/plugins/cache/coop`, which you can delete, and `"Bash(coop:*)"` and `"PowerShell(coop:*)"` in `.claude/settings.json`.
+- **For a while, in one checkout:** ask your agent for `coop stop`. From then on the sessions open there hear nothing of co-op, and the checkout shares nothing; what it was changing stays on the board for 12 hours, as of someone offline. The next session started there switches it on again, and so does any other `coop` command. (Antigravity does not say when a session starts: there only the command does.)
+- **In one repository, in Claude Code:** do the same, then run `claude plugin disable coop@coop --scope local` in that clone and start a new session. To undo it, the same with `enable`.
+
+Without `coop stop`, co-op's background process goes on for up to 30 minutes after the last call. Until then it shares what you change, as before.
+
+#### Removing it, and what it leaves
+
+Two things come first. A branch that is [built on a teammate's work](#once-your-branch-is-built-on-his) still needs `coop restack` for its merge. And ask your agent for `coop stop` in each clone it is open in, or co-op [goes on for a while](#to-switch-it-off-for-a-while-or-in-one-repository). Then:
+
+- **Claude Code:** the [README](../README.md#update-or-remove-it) has the two commands, which delete your invite and your options too. Left are `~/.claude/plugins/cache/coop`, which you can delete once no session is open, `"Bash(coop:*)"` and `"PowerShell(coop:*)"` in `.claude/settings.json`, and the [`coop` script](#coop-in-your-own-terminal) if you made one.
 - **Codex:** remove it with `codex plugin remove coop@coop && codex plugin marketplace remove coop`. Then delete the `coop` script, `~/.coop/config.json` and `.codex/rules/coop.rules`.
-- **Agents that use `~/.coop/config.json`:** delete that file once none of them needs it.
-- **Each clone:** `.git/coop/` (of a git worktree, `.git/worktrees/<name>/coop/` in the main clone) and the refs under `refs/coop/`, which you can [delete](#for-whoever-approves-it) once your branches are merged. A background process that is still running stops by itself after 30 minutes.
-- **The relay's machine:** run `node ~/.coop/coop-server.cjs uninstall`, then delete `~/co-op-relay` and `~/.coop`.
+- **The other agents:** as [their sections](#which-agent-does-what) say. Then delete what the setup prompt made: the `coop` script, the rule for `coop` in the agent's settings, and `~/.coop/config.json` once no agent needs it.
+- **Each clone**, and each of its worktrees, once your branches are merged. This deletes co-op's [own files](#what-co-op-keeps-in-a-checkout) and refs there, and nothing of yours:
+
+  ```bash
+  rm -rf "$(git rev-parse --git-path coop)"
+  git for-each-ref --format='delete %(refname)' refs/coop/ | git update-ref --stdin
+  ```
+
+- **The repository**, when the whole team stops: `.coop.json`, if you made one.
+- **The relay's machine:** run `node ~/.coop/coop-server.cjs uninstall`, then delete `~/co-op-relay` and `~/.coop`, which holds your own `config.json` too. On Linux, `loginctl disable-linger` if no other service of yours needs it.
 
 ### Versions that work together
 
@@ -301,7 +317,7 @@ coop msg send <user|"@all"> <text> [--about <file>]
 coop msg inbox
 coop view [--open|--no-open]       a live page for people: the picture of all of the above
 coop status
-coop stop                          stop this checkout's background daemon
+coop stop                          switch co-op off in this checkout, until the next session starts there or the next coop command
 coop version
 ```
 
@@ -1395,7 +1411,7 @@ co-op can stop an edit once; it can never approve one. It never returns `allow`,
 
 These are in the checkout's git directory (`.git/coop/`; for a git worktree, `.git/worktrees/<name>/coop/` in the main clone), for its owner only. On Windows, where those permissions do not apply, they are as private as the checkout's folder. Nothing there is committed to your branches.
 
-- The daemon's port and secret.
+- The daemon's port and secret, or that `coop stop` switched it off.
 - Its log, with the names of teammates who were given code.
 - The current prompt of each session, your plan and the task lists of the last 50 sessions, so that they survive a restart of the daemon within 24 hours. A task list is kept when its session ends, for when it is resumed. Only while you share them.
 - Of up to 200 conflicts that your agents were told of: the file's path, whose checkout, both branches, how many places and a hash of your file, so that their end is still told after such a restart. Not what is in the file.
@@ -1421,7 +1437,7 @@ co-op has no server of its own. The relay is a program on a machine of yours, an
 | **A checkout's own state** ([in full](#what-co-op-keeps-in-a-checkout)): prompts, plan, a log with the names of teammates who were given code | `.git/coop/` in each clone | the log is emptied when co-op's background process starts and it is over 1 MB; the rest stays | see below |
 | **[Copies](#backup) of the database** | where you put them | until you delete them | yours to delete |
 
-- **To take out a checkout's own state**, once the clone's branches are merged: delete the folder `.git/coop/`, or for a git worktree `.git/worktrees/<name>/coop/` in the main clone. Then delete each ref that `git for-each-ref refs/coop/` lists, with `git update-ref -d <ref>`. git keeps what those held until its own `git gc` clears it.
+- **To take out a checkout's own state**, once the clone's branches are merged, run the [two commands for each clone](#removing-it-and-what-it-leaves). git keeps what the refs held until its own `git gc` clears it.
 - **Text on the board enters teammates' agents.** So it goes to the provider of the model each of them uses, and into the history that agent keeps. That means names, branches, file paths, prompts, plans, notes, decisions, and lines of code where sharing is on. co-op cannot take it back from there.
 - **What the relay deletes** can stay in unused parts of the database file until SQLite writes over them. A copy made [with the command for it](#backup) does not have it.
 - **To end all of it**, stop the relay (`coop-server uninstall` when it is a service), then delete its database, the copies and the log. A plugin without a relay sends nothing.
@@ -1626,6 +1642,8 @@ docker compose -f deploy/compose.yml exec relay rm /data/copy.db
 #### Restoring a copy
 
 Stop the relay and put the copy in place of the database, without the `-wal` and `-shm` files that may be next to it. Then start the relay again.
+
+**On a new machine**, [install the relay](#the-relay-once-per-team) there first, without inviting anyone, and give the old one's options again: they are not in the copy. If its address is another one, each person replaces the part before the `#` in their invite. The secrets stay good. Then `uninstall` on the old machine.
 
 **An old copy brings back the people you removed since**: their secret opens the relay again. So look at what `people` lists before you run the last command, which starts the relay. `remove` them again: that works on a relay that is stopped too.
 
