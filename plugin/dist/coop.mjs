@@ -1340,7 +1340,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.3+d24f152447" : "dev";
+var BUILD = true ? "2.0.3+1daaeba6d7" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -4227,9 +4227,9 @@ var Stack = class {
       const hash = this.keep(snapshot, changes);
       const baseHash = onFork === snapshot ? hash : this.keep(onFork, changes);
       const written = remove || text2 !== null && (original == null || textHash(original) !== textHash(text2));
-      const was = original == null || !written ? "" : textHash(original);
       const old = entry.adopted.filter((item) => item.path === path && !stays(item)).flatMap((item) => [...item.before, { ...item, before: [] }, ...back?.has(item) ? [back.get(item)] : []]);
       const since = old.findLast((item) => item.from === from);
+      const was = original === null && since?.baseHash === baseHash ? since.was : original == null || !written ? "" : textHash(original);
       const before = old.filter((item, i) => item.baseHash !== baseHash && old.findLastIndex((other) => other.baseHash === item.baseHash) === i);
       return { path, hash, baseHash, from, user, at, added, fork, under: under.map((version2) => this.keep(version2, changes)), branch: theirBranch, before: before.slice(-MAX_REPLACED).map((item, i) => i || before.length <= MAX_REPLACED ? item : { ...item, was: "" }), was, mark: written ? mark : since?.mark ?? mark, seen: "" };
     });
@@ -4487,10 +4487,11 @@ async function landedAlone(fork, versions, given, steps) {
   }
   return null;
 }
-function isUndone(fork, taken2, text2, reset = false) {
+function isUndone(fork, taken2, text2, reset = false, away = false) {
   if (text2 === asFile(taken2)) return false;
   if (text2 === fork) return true;
-  if (text2 === null || fork === null || taken2 === GONE) return false;
+  if (text2 === null || fork === null) return false;
+  if (taken2 === GONE) return away && shared(lineCounts(fork), lineCounts(text2)) * 2 > size(lineCounts(fork));
   const { replaced, back, kept } = remains(fork, taken2, text2);
   return (replaced > 0 || reset) && back === replaced && kept === 0;
 }
@@ -7532,7 +7533,7 @@ ${toLf(theirs.text)}
     const [gone, stands] = [[], /* @__PURE__ */ new Set()];
     for (const item of stack.recorded(branch)) {
       const stat = statSync4(join9(repo.root, item.path), { throwIfNoEntry: false });
-      const [of, key3] = [[item.path, item.baseHash, ...item.before.map((old) => old.baseHash)].join("|"), `${fork}|${stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : digest(hidden.get(item.path) ?? "")}`];
+      const [of, key3] = [[item.path, item.baseHash, item.was, ...item.before.map((old) => old.baseHash)].join("|"), `${fork}|${stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : digest(hidden.get(item.path) ?? "")}`];
       let known = undoneAt.get(of);
       if (known?.key !== key3 || known.head !== null && known.head !== head) {
         const disk = readOwn(item.path);
@@ -7543,9 +7544,10 @@ ${toLf(theirs.text)}
         let asked2 = null;
         let guess = false;
         let proof;
+        const undoneTo = (before, taken3, reset = false) => isUndone(before, taken3, text2, reset, at.was !== "");
         const wentBack = async (before, taken3, since, version3 = "") => {
           const exact = is !== "" && since.was === is;
-          if (!exact && !isUndone(before, taken3, text2, true)) return false;
+          if (!exact && !undoneTo(before, taken3, true)) return false;
           const seen = version3 !== "" && (exact || item.seen === version3);
           asked2 = head;
           const has = (text3) => holds(before, taken3, text3);
@@ -7554,7 +7556,7 @@ ${toLf(theirs.text)}
           const out = tookOut(await headMoves(repo.root, item.path, at.mark, at.at), has);
           if (out?.by === "hand") return false;
           const sure = exact || seen || out?.by === "git" || out?.by === "reset" && out.text === text2;
-          if (!sure && !out && !isUndone(before, taken3, text2)) return false;
+          if (!sure && !out && !undoneTo(before, taken3)) return false;
           guess ||= !sure;
           proof = proof !== false && out?.by === "git";
           return true;
@@ -7563,10 +7565,11 @@ ${toLf(theirs.text)}
         for (let i = chain.length - 2; i >= 0; i--) {
           const old = chain[i];
           const version3 = stack.snapshot(old.baseHash);
-          if (version3 !== null && await wentBack(asFile(version3), taken2, chain[i + 1], old.baseHash)) [taken2, at] = [version3, old];
+          if (version3 === null || taken2 === GONE && item.seen !== old.baseHash && !holds(start, version3, text2)) continue;
+          if (await wentBack(asFile(version3), taken2, chain[i + 1], old.baseHash)) [taken2, at] = [version3, old];
         }
         if (!guess) stack.saw(item, at === item ? "" : at.baseHash);
-        const undone2 = asFile(taken2) !== start && (isUndone(start, taken2, text2) || await wentBack(start, taken2, at));
+        const undone2 = asFile(taken2) !== start && (undoneTo(start, taken2) || await wentBack(start, taken2, at));
         undoneAt.set(of, known = { key: key3, is: undone2, at: at.baseHash, head: asked2, guess, proof: proof === true });
       }
       if (known.guess) guessed.add(item.path);
@@ -8051,7 +8054,8 @@ ${toLf(theirs.text)}
     const theirs = new Map(taken2.map((item) => [item.path, item]));
     const untracked = await untrackedFiles(repo.root);
     const loose = untracked.filter((path) => theirs.has(path));
-    const tracked = await treeDiff(repo.root, ownBase, loose, stat);
+    const recorded = new Set(stack.recorded(own.branch).map((item) => item.path));
+    const tracked = await treeDiff(repo.root, ownBase, untracked.filter((path) => recorded.has(path)), stat);
     if (tracked === null) return { ...blank, error: "git could not compare the working tree with what this branch is built on" };
     const parts = [tracked];
     for (const path of loose) {
@@ -8257,7 +8261,7 @@ ${toLf(theirs.text)}
         const share2 = shareOf(item, atFork, versions, atTarget);
         const stale = !movedHere && item.fork !== fork && !await stillOn(item.fork, head2);
         const back = item.role === "taken" && atHead !== null && !last.has(item.path) && !stack.adopted(branch).some((entry) => entry.path === item.path);
-        while (versions.length && (stale || back || atHead === atFork || isUndone(versions.length > 1 ? asFile(versions.at(-2)) : start, versions.at(-1), atHead))) versions.pop();
+        while (versions.length && (stale || back || atHead === atFork || isUndone(versions.length > 1 ? asFile(versions.at(-2)) : start, versions.at(-1), atHead, false, item.role === "taken" && item.was !== ""))) versions.pop();
         if (!versions.length) {
           const there2 = said || share2 >= LANDED;
           files.push({ path: item.path, user: item.user, role: item.role, share: Math.round(share2 * 100) / 100, landed: there2 });
