@@ -1,6 +1,6 @@
 // What agents are told is still true when they hear it, and is said once and short (#218).
 import assert from 'node:assert/strict';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { WebSocketServer } from 'ws';
@@ -110,8 +110,57 @@ test('of one who has another change in the file by then, it is said that the one
     await goesOn();
     await bob.put({ 'src/cart.ts': CART.replace('return 2', 'return 3') });
     await sees(alice, 'src/cart.ts');
-    assert.equal(await alice.said(), "coop: bob's checkout on feat/bob no longer has the changes to src/cart.ts that yours conflicted with. That conflict is gone, unless they went to main or are still committed on that branch: then your branch meets it at the merge.", ends.name);
+    assert.equal(await alice.said(), "coop: bob's checkout on feat/bob no longer has the changes to src/cart.ts that yours conflicted with. That conflict is gone, unless they went to main or are only put aside, on a branch or in a stash: then your branch meets it at the merge.", ends.name);
     assert.equal(await alice.said(), '', 'once');
+  }
+});
+
+test('a conflict goes with the changes to the branch that is made for them: not over once that one is left, over once they are taken back (#477)', async (t) => {
+  const { alice, bob, sees } = await team(t, { 'src/cart.ts': CART });
+  const inBob = (...args) => git(bob.clone, ...args);
+  const on = async (branch) => {
+    await bob.put({});
+    await waitFor(async () => (await alice.who()).peers[0].branch === branch, { what: `alice to see ${branch}` });
+  };
+  await alice.put({ 'src/cart.ts': CART.replace('sum = 0', 'sum = 7') });
+  await inBob('switch', '-q', 'main');
+  await bob.put({ 'src/cart.ts': CART.replace('sum = 0', 'sum = 100') });
+  await sees(alice, 'src/cart.ts');
+  await alice.heard(/would not merge with bob's unmerged version/);
+  await inBob('switch', '-qc', 'feat/next');
+  await on('feat/next');
+  await inBob('commit', '-qam', 'his');
+  await inBob('switch', '-q', 'main');
+  await on('main');
+  await sees(alice, 'src/cart.ts', false);
+  assert.equal(await alice.said(), '', 'his commit is on the other branch');
+  await inBob('switch', '-q', 'feat/next');
+  await on('feat/next');
+  await bob.put({ 'src/cart.ts': CART.replace('return 2', 'return 3') });
+  await alice.heard(/src\/cart\.ts now merges cleanly with bob's unmerged version/);
+});
+
+test('that a conflict ended while no daemon ran here, or was not told before it stopped, is told by the next one to the session that goes on (#477)', async (t) => {
+  const { alice, bob, sees } = await team(t, { 'src/cart.ts': CART });
+  const conflict = /would not merge with bob's unmerged version/;
+  const takesBack = () => bob.put({ 'src/cart.ts': CART });
+  const hasAnother = () => bob.put({ 'src/cart.ts': CART.replace('return 2', 'return 3') });
+  const ends = [
+    [takesBack, /That conflict is gone/, () => alice.stop()],
+    [hasAnother, /now merges cleanly/, () => alice.stop()],
+    [takesBack, /That conflict is gone/, () => {}, () => sees(alice, 'src/cart.ts', false).then(() => alice.stop())],
+  ];
+  for (const [end, told, before, after] of ends) {
+    await alice.put({ 'src/cart.ts': CART.replace('sum = 0', 'sum = 7') });
+    await bob.put({ 'src/cart.ts': CART.replace('sum = 0', 'sum = 100') });
+    await sees(alice, 'src/cart.ts');
+    await alice.said(...prompt('goes-on'));
+    await alice.heard(conflict, { session: 'goes-on' });
+    await before();
+    await end();
+    await after?.();
+    assert.doesNotMatch(await alice.heard(told, { session: 'goes-on' }), conflict);
+    assert.deepEqual(JSON.parse(readFileSync(join(alice.clone, '.git/coop/memory.json'), 'utf8')).conflicts, [], 'nothing is left to tell');
   }
 });
 
