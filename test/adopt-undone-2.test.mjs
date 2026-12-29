@@ -1,7 +1,8 @@
 // The record of what a branch took from a teammate stays true (#187): when git undoes it, when the branch gets
 // another name, during a rebase, and when the teammate is on another branch for a moment.
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { git, run, waitFor } from './helpers.mjs';
@@ -232,9 +233,11 @@ test('a file taken from another branch of the same teammate stays, and is named 
   assert.equal(w.read(bob, LIST), TWO.replace('fifthOfAll', 'lastOfAll').replace('third,', 'thirdOfAll,'));
 });
 
+const ANOTHER = /src\/list\.ts is here from another branch of theirs/;
+
 /** bob builds on alice's list; she reworks all of it, and changes another file, in two commits. */
-async function reworked(t) {
-  const w = await setup(t, ['alice', 'bob']);
+async function reworked(t, env) {
+  const w = await setup(t, ['alice', 'bob'], FILES, env);
   const { alice, bob } = w;
   await w.write(alice, LIST, TWO);
   await w.commit(alice);
@@ -263,8 +266,12 @@ test('a branch squashed onto a new one after a rework is the same work, also whe
   await w.commit(alice);
   await g('branch', '-q', '-D', 'feat/alice');
   await on('feat/squashed');
-  const { code, stdout, stderr } = await bob.coop('adopt', LIST, '--from', 'alice');
-  assert.equal(code, 0, stderr);
+  // Where git is slow her answer can come too late: she is asked again once it is there, or after half a minute.
+  const { stdout } = await waitFor(async () => {
+    const result = await bob.coop('adopt', LIST, '--from', 'alice');
+    if (result.code) assert.match(result.stderr, /not answering/);
+    return !result.code && result;
+  }, { timeoutMs: 40_000, what: 'bob to take the rework' });
   assert.match(stdout, /their branch feat\/squashed/);
   assert.match(w.read(bob, LIST), /firstOfEach,[^]*fifthOfEach,/);
   await w.commit(bob);
@@ -277,7 +284,11 @@ test('after a rework, a branch with other work, or with a part of that one, is a
   const { alice, bob, g, on, ...w } = await reworked(t);
   const stays = async (branch) => {
     await on(branch);
-    assert.match((await bob.coop('adopt', LIST, '--from', 'alice')).stderr, /src\/list\.ts is here from another branch of theirs/, branch);
+    await waitFor(async () => {
+      const { code, stderr } = await bob.coop('adopt', LIST, '--from', 'alice');
+      assert.equal(code, 1, branch);
+      return ANOTHER.test(stderr);
+    }, { timeoutMs: 40_000, what: `bob to be told of ${branch}` });
     assert.equal(w.read(bob, LIST), TWO, branch);
   };
   await g('checkout', '-q', '-b', 'feat/other', 'origin/main');
@@ -289,6 +300,54 @@ test('after a rework, a branch with other work, or with a part of that one, is a
   await g('checkout', 'origin/main', '--', HELP);
   await w.commit(alice);
   await stays('feat/part');
+});
+
+test('a teammate who is on another branch since the last look at their checkout is not taken for being on the old one (#399)', { skip: process.platform === 'win32' && 'the stand-in for git is a shell script' }, async (t) => {
+  // While `diff` is there, a look at alice's checkout waits after it read the branch; while `status` is, before.
+  const bin = mkdtempSync(join(tmpdir(), 'coop-git-'));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  const [diff, status, waits] = ['diff', 'status', 'waits'].map((name) => join(bin, name));
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" diff "*) while [ -e '${diff}' ]; do : > '${waits}'; sleep 0.05; done;; *" status "*) while [ -e '${status}' ]; do sleep 0.05; done;; esac\nPATH="\${PATH#*:}" exec git "$@"\n`, { mode: 0o755 });
+  const { alice, bob, g, on, ...w } = await reworked(t, { alice: { PATH: `${bin}:${process.env.PATH}` }, bob: { COOP_CODE_TIMEOUT_MS: '1000' } });
+  await on('feat/alice');
+  const hers = async () => (await bob.who()).peers[0];
+  const touched = async () => (await hers()).lights.find((light) => light.path === LIST).touchedAt;
+  const before = await touched();
+  writeFileSync(diff, '');
+  writeFileSync(join(alice.clone, NOTE), 'export const note = 2\n');
+  const look = alice.who();
+  await waitFor(() => existsSync(waits), { what: 'the look that waits' });
+  await g('checkout', '-q', '-b', 'feat/other', 'origin/main');
+  writeFileSync(join(alice.clone, LIST), FILES[LIST].replace('third,', 'thirdOfAll,'));
+  await w.commit(alice);
+  writeFileSync(status, '');
+  rmSync(diff);
+  await waitFor(async () => (await touched()) !== before, { what: 'bob to see her new list' });
+  assert.equal((await hers()).branch, 'feat/alice');
+  assert.equal((await bob.coop('adopt', LIST, '--from', 'alice')).code, 1);
+  assert.equal(w.read(bob, LIST), TWO);
+  rmSync(status);
+  await look;
+  await on('feat/other');
+  await waitFor(async () => ANOTHER.test((await bob.coop('adopt', LIST, '--from', 'alice')).stderr), { what: 'bob to be told of the other branch' });
+  assert.equal(w.read(bob, LIST), TWO);
+});
+
+test('a file that is the same on the branch a teammate goes to is asked about again before it is taken (#399)', async (t) => {
+  const { alice, bob, g, on, ...w } = await reworked(t);
+  await on('feat/alice');
+  // Heard with her version, which is of the branch he built on.
+  await waitFor(async () => /alice changed src\/list\.ts after you built on it/.test(await said(bob)), { what: 'bob to hear of the rework' });
+  // A branch with her list and not the rest, made without a file being written.
+  await g('read-tree', 'origin/main');
+  await g('add', LIST);
+  const part = (await g('commit-tree', (await g('write-tree')).trim(), '-p', 'origin/main', '-m', 'part')).trim();
+  await g('read-tree', 'HEAD');
+  await g('branch', 'feat/part', part);
+  await g('checkout', '-q', 'feat/part');
+  await on('feat/part');
+  assert.match((await bob.coop('adopt', LIST, '--from', 'alice')).stderr, ANOTHER);
+  assert.equal(w.read(bob, LIST), TWO);
 });
 
 test('a lock file is left out with a manifest that was taken from another branch of the same teammate (#387)', async (t) => {
