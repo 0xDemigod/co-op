@@ -244,7 +244,7 @@ function findRepo(start) {
 }
 function repoRelative(repo, file, real = realpathSync) {
   const from = (real2) => relative(realPath(repo.root, real2), realPath(file, real2));
-  const outside = (rel2) => !rel2 || rel2.startsWith("..") || isAbsolute(rel2);
+  const outside = (rel2) => !rel2 || rel2 === ".." || rel2.startsWith(`..${sep}`) || isAbsolute(rel2);
   let rel = from(real);
   if (outside(rel)) {
     const onDisk = from(realpathSync.native);
@@ -1411,7 +1411,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.6+ff1d68ae26" : "dev";
+var BUILD = true ? "2.0.6+20309743d9" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
