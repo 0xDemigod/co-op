@@ -1420,7 +1420,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.9+102b29d6e8" : "dev";
+var BUILD = true ? "2.0.9+d10d647222" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -2961,6 +2961,8 @@ var LocalGraph = class _LocalGraph {
         const all = [.../* @__PURE__ */ new Set([source, ...theirs.keys()])].filter((file) => file.endsWith(".rs") && file !== path).map((file) => ({ file, one: versionsOf(file) }));
         if (all.some(({ one }) => one.includes(null))) return [];
         const read = all.flatMap(({ file, one }) => one.map((each) => ({ file, one: each })));
+        let written;
+        const variants = () => written ??= new Set((existsSync4(join5(this.repo.root, source)) ? this.inspect(source, readFileSync6(join5(this.repo.root, source), "utf8"), "exports") : null)?.variants ?? []);
         const before = /* @__PURE__ */ new Set([...this.known, source]);
         const isHere = (file) => theirs.get(file) != null || (!theirs.has(file) || changed.has(file)) && existsSync4(join5(this.repo.root, file));
         const now = new Set(before);
@@ -2978,7 +2980,7 @@ var LocalGraph = class _LocalGraph {
           const cut = from.lastIndexOf("::");
           return cut > 0 && depth <= 5 && stands(at, from.slice(0, cut), from.slice(cut + 2), depth + 1);
         };
-        return names.filter((name) => uses.some((item) => item.imported === name.replace(/\(.*/s, "") && leads(item)) && (asks || name.endsWith(")") || this.rustSettled(name, source, uses, read, (item) => stands(path, item.from, item.imported))));
+        return names.filter((name) => uses.some((item) => item.imported === name.replace(/\(.*/s, "") && leads(item)) && (asks || name.endsWith(")") || this.rustSettled(name, source, uses, read, (item) => stands(path, item.from, item.imported), variants)));
       }
       if (types) {
         const again = asks || versionsOf(source).length ? [] : [.../* @__PURE__ */ new Set([...this.known, ...changed, ...theirs.keys()])].filter((file) => rewrites(file, source)).flatMap((file) => {
@@ -3013,8 +3015,8 @@ var LocalGraph = class _LocalGraph {
       return [];
     }
   }
-  /** Rust: the same for one name. What a path names is in that file or nowhere; but a type may have a function from an `impl` in another file, or a member through a trait, a `Deref` or a macro. */
-  rustSettled(name, source, uses, versions, stands) {
+  /** Rust: the same for one name. What a path names is in that file or nowhere; but a type may have a function from an `impl` in another file, or a member through a trait, a `Deref` or a macro. `variants`: the `Type.Variant` of `source` that no derive writes. */
+  rustSettled(name, source, uses, versions, stands, variants) {
     if (uses.some((item) => item.imported === name && item.heir && name.includes("."))) return versions.some(({ file, one }) => file === source && one.symbols.some((symbol) => symbol.name === rootSymbol(name) && symbol.kind === "interface"));
     const [type, last] = [rootSymbol(name), name.slice(name.lastIndexOf(".") + 1)];
     const has = (one, name2) => one.symbols.some((symbol) => symbol.name === name2);
@@ -3022,7 +3024,7 @@ var LocalGraph = class _LocalGraph {
     if (!this.complete) return false;
     if (versions.some(({ one }) => one.symbols.some((symbol) => symbol.name === type && symbol.kind === "type"))) return false;
     if (TRAIT_NAMES.has(last) || !versions.some(({ file, one }) => file === source && has(one, type))) return false;
-    if (versions.some(({ one }) => has(one, name) || has(one, `${type}.deref`) || one.open?.includes(type) || one.symbols.some((owner) => owner.kind === "interface" && has(one, `${owner.name}.${last}`)))) return false;
+    if (versions.some(({ one }) => has(one, name) || has(one, `${type}.deref`) || one.open?.includes(type) && !(one.variants?.some((each) => rootSymbol(each) === type) && variants().has(name)) || one.symbols.some((owner) => owner.kind === "interface" && has(one, `${owner.name}.${last}`)))) return false;
     const traits = versions.flatMap(({ one }) => one.bases?.[type] ?? []).filter((trait) => !PLAIN_TRAITS.test(trait));
     const known = (trait) => versions.some(({ one }) => one.symbols.some((symbol) => symbol.name === trait && symbol.kind === "interface")) || this.graph.find(trait, 200).some((id) => this.graph.symbol(id)?.kind === "interface");
     if (!traits.every(known)) return false;

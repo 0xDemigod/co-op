@@ -3784,6 +3784,31 @@ test('a teammate moves a member to a nested base of a generic type, or removes i
   }
 });
 
+test('Rust: a variant is told of an enum with a derive that is not known, and a function is not', async (t) => {
+  const args = (attributes) => `${attributes}\npub enum Format { Json, Text }\nimpl Format { pub fn all() {} pub fn short(&self) {} }\n`;
+  const files = { 'Cargo.toml': '[package]\nname = "shop"\n', 'src/lib.rs': 'pub mod args;\npub mod print;\n', 'src/print.rs': '' };
+  const use = (attributes, from, to, body = 'match format { Format::Json => 1, _ => 2 };', more = '') =>
+    told(t, { ...files, 'src/args.rs': args(attributes) }, { 'src/args.rs': args(attributes).replaceAll(from, to) + more }, 'src/print.rs', `use crate::args::Format;\nfn print(format: Format) { ${body} }\n`);
+  const all = 'Format::all(); format.short();';
+  // As today.
+  assert.deepEqual(await use('#[derive(Debug)]', 'Json', 'Lines'), ['Format.Json']);
+  assert.deepEqual(await use('#[derive(Debug)]', 'all', 'every', all), ['Format.all']);
+
+  for (const attributes of ['#[derive(Debug, clap::ValueEnum)]', '#[derive(EnumIter)]', '/// How to print.\n#[derive(Debug)]\n#[derive(ToSchema)]\n#[non_exhaustive]']) {
+    assert.deepEqual(await use(attributes, 'Json', 'Lines'), ['Format.Json'], attributes);
+    assert.deepEqual(await use(attributes, 'all', 'every', all), [], `${attributes}: a function`);
+    assert.deepEqual(await use(attributes, 'short', 'brief', all), [], `${attributes}: a method`);
+    assert.deepEqual(await use(attributes, 'Text', 'Plain'), [], `${attributes}: another variant`);
+    assert.deepEqual(await use(attributes, 'Json', 'Lines', undefined, 'impl Format { pub const Json: Format = Format::Lines; }\n'), [], `${attributes}: a constant in its place`);
+  }
+  for (const attributes of ['#[bitflags]', '#[derive(ValueEnum)]\n#[value(rename_all = "lower")]', '#[bitflags]\n#[derive(ValueEnum)]']) assert.deepEqual(await use(attributes, 'Json', 'Lines'), [], attributes);
+  // The teammate gave it an attribute that may write it anew.
+  assert.deepEqual(await told(t, { ...files, 'src/args.rs': args('#[derive(ValueEnum)]') }, { 'src/args.rs': args('#[bitflags]\n#[derive(ValueEnum)]').replace('Json', 'Lines') }, 'src/print.rs', 'use crate::args::Format;\nfn print(format: Format) { match format { Format::Json => 1, _ => 2 }; }\n'), []);
+  // A struct: the field may come through a Deref.
+  const level = '#[derive(Debug, Deref)]\npub struct Level { pub on_hand: u32 }\n';
+  assert.deepEqual(await told(t, { ...files, 'src/args.rs': level }, { 'src/args.rs': level.replace('on_hand', 'left') }, 'src/print.rs', 'use crate::args::Level;\nfn print(level: &Level) { level.on_hand; }\n'), []);
+});
+
 test('an example that takes the published package is not told of a change to the one in the repository', async (t) => {
   const core = { 'packages/core/package.json': '{ "name": "@shop/core", "version": "2.1.0", "main": "src/index.ts" }', 'packages/core/src/index.ts': 'export function open() {}\n' };
   const his = { 'packages/core/src/index.ts': 'export function start() {}\n' };
