@@ -1419,7 +1419,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.8+f9c6771511" : "dev";
+var BUILD = true ? "2.0.8+d480121718" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -2834,14 +2834,14 @@ var LocalGraph = class _LocalGraph {
       const to = next?.of ? this.graph.qualified(path, this.graph.file(path)?.imports ?? [], next.of) : at;
       if (!symbol?.result || !next || !to) return false;
       via.push({ path, name: declaration, result: symbol.result });
-      const value = { folder: to, name: next.name, many: next.many };
+      const value = { folder: to, name: next.name, many: next.many, channel: next.channel };
       [type, returns] = symbol.kind === "function" || symbol.kind === "method" ? [null, value] : [value, null];
       return true;
     };
     if (held && !enter(folder, name)) return;
     for (const step of steps.slice(0, -1)) {
       if (step === "()") [type, returns] = [returns, null];
-      else if (step === "[]") type = type?.many ? { ...type, many: false } : null;
+      else if (step === "[]" || step === "<-") type = type?.many && (step === "<-" ? type.channel : !type.channel) ? { folder: type.folder, name: type.name, many: false } : null;
       else if (!type || type.many || !enter(type.folder, `${type.name}.${step}`)) return;
       if (!type && !returns) return;
     }
