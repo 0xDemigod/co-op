@@ -1,6 +1,6 @@
 import './node.ts';
 import { X509Certificate } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createSecureContext } from 'node:tls';
@@ -88,6 +88,10 @@ function manage(command: string, names: string[], dbPath: string, repos: string[
   }
   const name = names[0] ?? '';
   if (command === 'invite') relayAddress(address);
+  // Only the relay and an invite make the database: anywhere else a mistyped `--db` would leave an empty one behind and answer from it.
+  if (command !== 'invite' && dbPath !== ':memory:' && !existsSync(dbPath)) {
+    throw new Error(`no database at ${dbPath}: if the relay keeps its database elsewhere, --db names that path`);
+  }
   const db = openDatabase(dbPath);
   try {
     const people = new People(db);
