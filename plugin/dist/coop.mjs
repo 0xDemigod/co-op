@@ -1412,7 +1412,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.7+9eec15bdaa" : "dev";
+var BUILD = true ? "2.0.7+1a1ff4e2e9" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
