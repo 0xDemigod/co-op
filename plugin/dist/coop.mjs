@@ -1413,7 +1413,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.7+dea218b812" : "dev";
+var BUILD = true ? "2.0.7+ee2467b057" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -9648,6 +9648,8 @@ import { homedir as homedir3 } from "node:os";
 import { resolve as resolve3 } from "node:path";
 function parsePatch(patch) {
   let lines = patch.trim().split(/\r?\n/);
+  const word = /^(?:cat\s+)?<<(['"]?)(\w+)\1\s*$/.exec(lines[0])?.[2];
+  if (word && lines.at(-1) === word) lines = lines.slice(1, -1);
   if (lines.length >= 4 && /^<<(['"]?)EOF\1$/.test(lines[0]) && lines.at(-1)?.endsWith("EOF")) lines = lines.slice(1, -1);
   if (lines.length < 2 || lines[0]?.trim() !== "*** Begin Patch" || lines.at(-1)?.trim() !== "*** End Patch") return null;
   lines = lines.slice(lines[1]?.trim().startsWith("*** Environment ID:") ? 2 : 1, -1);
