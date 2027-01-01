@@ -551,7 +551,7 @@ function boardFor(origin, json) {
 }
 async function settingsOnMain(root, remote) {
   let json = null;
-  for (const branch of ["HEAD", "main", "master"]) json ??= await fileAt(root, `refs/remotes/${remote}/${branch}`, ".coop.json");
+  for (const branch of ["HEAD", "main", "master", "trunk"]) json ??= await fileAt(root, `refs/remotes/${remote}/${branch}`, ".coop.json");
   return json;
 }
 async function findProject(root) {
@@ -590,15 +590,20 @@ async function forkNote(root, key2) {
     if (key2 !== project.key) return `${project.key} lists this fork, ${origin}: start a new session to be on its board`;
     return `this checkout is ${origin}, which ${project.key} lists as its fork: it is on that board and not on its own, and main is ${project.remote}'s`;
   }
-  if (upstream && upstream !== origin && upstream !== key2) {
-    return `on its own board, not on that of ${upstream} (remote upstream). To share that one, .coop.json on the project's main must have "board": "${upstream}" and "forks": ["${origin}"]; then git fetch upstream and start a new session`;
-  }
   let here = null;
   try {
     here = readFileSync2(join2(root, ".coop.json"), "utf8");
   } catch {
   }
   const listed = boardFor(origin, here);
+  if (upstream && upstream !== origin && upstream !== key2) {
+    if (listed === upstream && await settingsOnMain(root, "upstream") === null) {
+      const refs = (await tryGit(root, ["for-each-ref", "--format=%(refname)", "refs/remotes/upstream"]) ?? "").trim().split(/\r?\n/).filter(Boolean);
+      if (refs.length === 0) return "the project lists this fork in .coop.json, but its main is not here. To be on the project's board: git fetch upstream and start a new session";
+      if (!refs.some((ref) => /^refs\/remotes\/upstream\/(HEAD|main|master|trunk)$/.test(ref))) return "the project lists this fork in .coop.json, but its main branch has another name. To be on the project's board: git remote set-head upstream -a and start a new session";
+    }
+    return `on its own board, not on that of ${upstream} (remote upstream). To share that one, .coop.json on the project's main must have "board": "${upstream}" and "forks": ["${origin}"]; then git fetch upstream and start a new session`;
+  }
   return listed && listed !== origin && listed !== key2 ? "the project lists this fork in .coop.json, but its main is not here. To be on the project's board: git remote add upstream <the project's address>, git fetch upstream, and start a new session" : null;
 }
 async function repoKey(root) {
@@ -1413,7 +1418,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.8+d71bea0e5c" : "dev";
+var BUILD = true ? "2.0.8+9ed4463653" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
