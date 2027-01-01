@@ -265,6 +265,13 @@ Two things come first. A branch that is [built on a teammate's work](#once-your-
   git for-each-ref --format='delete %(refname)' refs/coop/ | git update-ref --stdin
   ```
 
+  In PowerShell on Windows:
+
+  ```powershell
+  Remove-Item -LiteralPath (git rev-parse --git-path coop) -Recurse -Force
+  git for-each-ref --format='%(refname)' refs/coop/ | ForEach-Object { git update-ref -d $_ }
+  ```
+
 - **The repository**, when the whole team stops: `.coop.json`, if you made one.
 - **The relay's machine:** run `node ~/.coop/coop-server.cjs uninstall`, then delete `~/co-op-relay` and `~/.coop`, which holds your own `config.json` too. On Linux, `loginctl disable-linger` if no other service of yours needs it. On Windows, [remove the task](#on-each-system) instead of `uninstall`.
 
@@ -303,6 +310,8 @@ Start Claude Code with the plugin for one session (it replaces an installed copy
 export COOP_TOKEN='<your invite>'   # with a team token, also COOP_SERVER=ws://<relay-host>:7667 COOP_USER=<your-name>
 claude --plugin-dir /path/to/co-op/plugin
 ```
+
+In PowerShell the first line is `$env:COOP_TOKEN = '<your invite>'`, and the same for the others.
 
 ## Commands
 
