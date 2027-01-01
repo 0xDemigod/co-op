@@ -532,6 +532,27 @@ test('#731: people, allow and remove end with 1 where there is no database, and 
   assert.match(people.stderr, /^nobody has an access in /);
 });
 
+test('#820: the relay and its commands name the file SQLite could not read', async (t) => {
+  const { db, command } = folder(t);
+  const original = Buffer.from('this is not a database\n');
+  writeFileSync(db, original);
+  for (const args of [
+    ['invite', 'Maya', '--repo', SHOP, '--address', ADDRESS],
+    ['allow', 'Maya', '--repo', SHOP],
+    ['people'],
+    ['remove', 'Maya'],
+    ['--port', '0'],
+  ]) {
+    const answer = await command(...args);
+    assert.equal(answer.code, 1, args.join(' '));
+    assert.equal(answer.stdout, '', args.join(' '));
+    assert.ok(answer.stderr.includes(db), answer.stderr);
+    assert.match(answer.stderr, /file is not a database/, args.join(' '));
+    assert.match(answer.stderr, /Restoring a copy/, args.join(' '));
+    assert.deepEqual(readFileSync(db), original, args.join(' '));
+  }
+});
+
 test('#763: bad --port and COOP_PORT name their source and value, and --port wins over COOP_PORT', async (t) => {
   const { db, running } = folder(t);
   const k8s = 'tcp://10.96.12.7:7667';

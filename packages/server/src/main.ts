@@ -80,6 +80,23 @@ function tlsValidity(cert: string | Buffer): string {
   return `TLS certificate valid until ${time(validTo)}`;
 }
 
+function databaseError(error: unknown, dbPath: string): unknown {
+  if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== 'ERR_SQLITE_ERROR') return error;
+  const detail = `database ${dbPath}: ${error.message}`;
+  switch (error.message) {
+    case 'file is not a database':
+      return new Error(`${detail}. Check that --db points to the relay database. For a damaged file, see "Restoring a copy" in the guide.`);
+    case 'database disk image is malformed':
+      return new Error(`${detail}. See "Restoring a copy" in the guide.`);
+    case 'attempt to write a readonly database':
+      return new Error(`${detail}. Check the permissions of the file and its folder.`);
+    case 'database or disk is full':
+      return new Error(`${detail}. Check the free space on the disk that holds the database.`);
+    default:
+      return error;
+  }
+}
+
 /** Unspecified and loopback addresses refer to each recipient's own machine; server startup keeps using isLoopback. */
 function isLocalOnlyInvite(hostname: string): boolean {
   const host = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
@@ -175,7 +192,13 @@ async function main(): Promise<void> {
   if (values.address && command !== 'invite' && !installing) throw new Error('--address goes with invite and install: see --help');
   if ((installing || command === 'uninstall') && names.length > 0) throw new Error(`${command} takes options only: see --help`);
   if (command === 'uninstall') return uninstall(dbPath);
-  if (command !== undefined && !installing) return manage(command, names, dbPath, values.repo ?? [], address ?? addressOf(kept) ?? '');
+  if (command !== undefined && !installing) {
+    try {
+      return manage(command, names, dbPath, values.repo ?? [], address ?? addressOf(kept) ?? '');
+    } catch (error) {
+      throw databaseError(error, dbPath);
+    }
+  }
 
   const [portFrom, portRaw] =
     values.port !== undefined
@@ -227,7 +250,7 @@ async function main(): Promise<void> {
     tls,
     log,
   }).catch((error: unknown) => {
-    throw (error as NodeJS.ErrnoException).code === 'EADDRINUSE' ? new Error(inUse) : error;
+    throw (error as NodeJS.ErrnoException).code === 'EADDRINUSE' ? new Error(inUse) : databaseError(error, dbPath);
   });
   const scheme = server.tls ? 'wss' : 'ws';
   log(`coop-server ${BUILD} listening on ${scheme}://${host}:${server.port}${isLoopback(host) ? ' (this machine only: for teammates on your network, start it with --host 0.0.0.0)' : ''}`);
