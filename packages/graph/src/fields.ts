@@ -58,6 +58,46 @@ export function enumMembers(root: Node): Map<string, Set<string> | null> {
 /** Without its quotes. A file that cannot be read with a variable called `using` is read with `usin_` for it, and for some members of that name too. */
 const memberName = (name: Node): string => name.text.replace(/^(["'])(.*)\1$/, '$2').replace(/^usin_$/, 'using');
 
+/** What gives an object keys from outside: `ROUTES.cart = 1`, `ROUTES['cart'] = 1`, `Object.assign(ROUTES, more)`. */
+function givenLater(root: Node): Set<string> {
+  const names = new Set<string>();
+  /** The object without what TypeScript writes around it: `(ROUTES as any)`. */
+  const bare = (node: Node | null): Node | null => {
+    if (node?.type === 'type_assertion') return bare(node.lastNamedChild);
+    return node && /^(parenthesized|as|satisfies|non_null)_expression$/.test(node.type) ? bare(node.firstNamedChild) : node;
+  };
+  for (const node of root.descendantsOfType(['assignment_expression', 'augmented_assignment_expression', 'call_expression'])) {
+    const target = node?.type === 'call_expression' ? null : bare(node?.childForFieldName('left') ?? null);
+    if (target && /^(member|subscript)_expression$/.test(target.type)) names.add(bare(target.childForFieldName('object'))?.text ?? '');
+    else if (/^(Object\s*\.\s*(assign|definePropert(y|ies)|setPrototypeOf)|Reflect\s*\.\s*(set|defineProperty|setPrototypeOf))$/.test(node?.childForFieldName('function')?.text ?? '')) names.add(bare(node!.childForFieldName('arguments')?.firstNamedChild ?? null)?.text ?? '');
+  }
+  return names;
+}
+
+/** The keys of each constant at the top of the file that is an object written there: `const ROUTES = { cart: 1 } as const`. Not of one that may have others: with a spread, a computed key or a type of its own, or that the file adds to. */
+export function objectKeys(root: Node): Map<string, Set<string>> {
+  const found = new Map<string, Set<string>>();
+  for (const statement of root.namedChildren) {
+    const node = statement?.type === 'export_statement' ? statement.childForFieldName('declaration') : statement;
+    if (node?.type !== 'lexical_declaration' || node.childForFieldName('kind')?.text !== 'const') continue;
+    for (const constant of node.namedChildren) {
+      const name = constant?.childForFieldName('name');
+      if (name?.type !== 'identifier' || constant!.childForFieldName('type')) continue;
+      let value = constant!.childForFieldName('value');
+      // `as const` has no type behind it, `as Routes` has one.
+      while (value?.type === 'satisfies_expression' || value?.type === 'parenthesized_expression' || (value?.type === 'as_expression' && value.lastChild?.type === 'const')) value = value.namedChildren.find((child) => child?.type !== 'comment') ?? null;
+      if (value?.type !== 'object') continue;
+      const parts = value.namedChildren.filter((part) => part?.type !== 'comment');
+      const keys = parts.map((part) => (part?.type === 'shorthand_property_identifier' ? part : (part?.childForFieldName('key') ?? part?.childForFieldName('name'))));
+      if (!keys.every((key) => /^(shorthand_property_identifier|property_identifier|string|number)$/.test(key?.type ?? ''))) continue;
+      const names = keys.map((key) => memberName(key!));
+      if (!names.includes('__proto__')) found.set(name.text, new Set(names.map((key) => (key in Object.prototype ? `${key}()` : key))));
+    }
+  }
+  if (found.size) for (const name of givenLater(root)) found.delete(name);
+  return found;
+}
+
 /** What a class has: on its values, and on itself. One that only the class can use, or that every object has, is there as `name()`: nobody is told of it, nor that it is gone. */
 type Members = { fields: Set<string>; statics: Set<string> };
 
@@ -282,7 +322,7 @@ const SAME_FIELDS = /^(React\.)?(Readonly|Required|Promise|PropsWithChildren)$/;
  */
 export function importedFields(root: Node, imports: ImportInfo[]): Map<number, string> {
   const direct = new Map<number, string>();
-  if (imports.length === 0 && !/\brequire\b/.test(root.text)) return direct;
+  if (imports.length === 0 && !/\b(?:require|import)\b/.test(root.text)) return direct;
   const byName = new Map(imports.map((item) => [item.local, item]));
   /** A value of an import, or of an object type of this file, by what its fields hold. */
   type Binding = { item?: ImportInfo; fields?: Map<string, Binding | null>; array: boolean };
@@ -515,7 +555,18 @@ export function importedFields(root: Node, imports: ImportInfo[]): Map<number, s
         if (!needed()) (whole.spared ??= []).push(property.text);
       }
       if (of?.item?.imported === '*' && !needed()) unsure.add(`${of.item.local}.${property?.text}`);
-      if (!maybe && object?.type === 'call_expression' && property && needed()) direct.set(object.id, property.text);
+      let target = object;
+      let isAwaited = false;
+      while (target?.type === 'parenthesized_expression') target = target.firstNamedChild;
+      if (target?.type === 'await_expression') {
+        isAwaited = true;
+        target = target.firstNamedChild;
+        while (target?.type === 'parenthesized_expression') target = target.firstNamedChild;
+      }
+      const isImport = target?.type === 'call_expression' && target.childForFieldName('function')?.type === 'import';
+      if (property && needed() && (isImport ? (isAwaited || inType(node)) : (!maybe && object?.type === 'call_expression'))) {
+        direct.set(target!.id, property.text);
+      }
     } else if (kind === 'nested_type_identifier' || kind === 'nested_identifier') {
       // `api.Options`, and the `api.ui` of `api.ui.Props`.
       const node = cursor.currentNode;
@@ -611,6 +662,19 @@ function spared(node: Node): Node | null {
   }
   if (node.type === 'binary_expression' && !/^(&&|\|\||\?\?)$/.test(node.childForFieldName('operator')?.text ?? '') && !/^(undefined|null)$/.test(node.childForFieldName('right')?.type ?? '')) return null;
   return node.childForFieldName('left') ?? node.childForFieldName('condition') ?? node.childForFieldName('argument') ?? node.firstNamedChild;
+}
+
+/** Whether `node` is in a TypeScript type position (not a runtime expression). */
+function inType(node: Node): boolean {
+  for (let up = node.parent, child = node; up; child = up, up = up.parent) {
+    if (up.type === 'type_query' || up.type === 'type_annotation' || up.type === 'type_predicate_annotation' || up.type === 'asserts_annotation' || up.type === 'type_arguments' || up.type === 'constraint' || up.type === 'default_type' || up.type === 'implements_clause') return true;
+    if (up.type === 'type_alias_declaration') return up.childForFieldName('value')?.id === child.id;
+    if (up.type === 'as_expression' || up.type === 'satisfies_expression') {
+      return up.namedChildren.filter((part) => part && part.type !== 'comment').at(-1)?.id === child.id;
+    }
+    if (!/(?:_type|type_)/.test(up.type) && up.type !== 'asserts') return false;
+  }
+  return false;
 }
 const isChained = (node: Node): boolean => node.children.some((child) => child?.type === '?.' || child?.type === 'optional_chain');
 const SPARES = new Set(['call_expression', 'member_expression', 'subscript_expression', 'binary_expression', 'ternary_expression', 'unary_expression', 'parenthesized_expression', 'assignment_expression']);
@@ -945,6 +1009,33 @@ export function importedPythonFields(root: Node, imports: ImportInfo[]): void {
     } else if (kind === 'try_statement' || kind === 'with_statement') {
       const parts = children(cursor.currentNode);
       if (parts.some((part) => /^(except|with)_clause$/.test(part.type) && /^[^:]*\bAttributeError\b/.test(part.text))) caught = Math.max(caught, parts.find((part) => part.type === 'block')?.endIndex ?? 0);
+    } else if (kind === 'match_statement') {
+      const node = cursor.currentNode;
+      const subjects = node.childrenForFieldName('subject');
+      const hasClass = (pattern: Node | null | undefined): boolean => {
+        if (!pattern) return false;
+        if (pattern.type === 'class_pattern') return true;
+        if (pattern.type === 'case_pattern' || pattern.type === 'as_pattern' || pattern.type === 'union_pattern') return children(pattern).some(hasClass);
+        return false;
+      };
+      const clauses = children(node.childForFieldName('body')).filter((part) => part.type === 'case_clause');
+      const onePattern = (clause: Node) => {
+        const patterns = children(clause).filter((part) => part.type === 'case_pattern');
+        return patterns.length === 1 && children(patterns[0]!).some(hasClass);
+      };
+      if (subjects.length === 1 && subjects[0] && clauses.some(onePattern)) {
+        here.names.set(`${subjects[0].text}?`, () => ({ item: imports[0]!, is: 'name' }));
+      }
+    } else if (kind === 'comparison_operator') {
+      const raw = cursor.currentNode.children.filter((child) => child && child.type !== 'comment' && child.type !== 'line_continuation');
+      for (const [i, part] of raw.entries()) {
+        if (!part || part.type !== 'call' || part.childForFieldName('function')?.text !== 'type') continue;
+        const adjacent = raw[i - 1]?.type === 'is' || raw[i - 1]?.type === '==' || raw[i + 1]?.type === 'is' || raw[i + 1]?.type === '==';
+        if (!adjacent) continue;
+        const list = part.childForFieldName('arguments');
+        const args = list?.type === 'argument_list' ? children(list) : [];
+        if (args.length === 1 && args[0]) here.names.set(`${args[0].text}?`, () => ({ item: imports[0]!, is: 'name' }));
+      }
     } else if (kind === 'call') {
       const node = cursor.currentNode;
       const callee = node.childForFieldName('function')?.text ?? '';

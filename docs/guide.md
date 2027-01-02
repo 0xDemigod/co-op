@@ -65,7 +65,7 @@ Each message takes little of its context, the text its model reads: one line, or
 | Its plan names files others are changing or plan to change | one message as soon as the plan is written, with who and what |
 | It reads a file with someone's unmerged work | one line: "What you are reading may not include their work" |
 | It edits a declaration that someone online edited in the last 15 minutes | the edit is stopped once |
-| It edits code that uses, or is used by, declarations someone is changing | one line for all of those in one file, once |
+| It edits code that uses, or is used by, declarations someone is changing | one line for those it uses and one for those that use it, once, with who is changing them |
 | It edits another declaration of a file someone is changing, or a file with older unmerged work or that of someone offline, or one that someone plans to change | one line, once; after a read that named them, only what a trial merge says of the edit |
 | Its file stops merging with the version of a teammate who shares code, by its change or theirs | one line: how many conflicts and in which declarations; one more when it merges again |
 | Its edit leaves a file that git would not merge with [a branch that a teammate pushed](#when-a-pushed-branch-waits-for-its-review) and that is not on `main` yet | one line, once per session for each file: which branch, which lines, the command that shows its change, and the names of up to three more such branches |
@@ -952,6 +952,7 @@ What is not told:
 - What a language allows to be there twice: overloads, interfaces, namespaces and enums, which merge, and a type and a value of one name.
 - In Go: `init`, `_`, and files for different platforms or with different build tags. Also a `_test` package beside the one it tests, and files of a folder that each have a `main`.
 - A declaration that moved from one file to another.
+- A name that one of you imports and the other declares.
 
 #### What co-op compares
 
@@ -976,6 +977,7 @@ co-op reads the file as it would be after the edit, and the files this checkout 
 - The same where the value is a field of the class that the code is in (`this.cart.total()`): one with a type, one made in place (`cart = new Cart()`), or a parameter of its constructor (`constructor(private readonly cart: Cart)`).
 - The same fields where the file takes the value out of a typed object, as a component does with its props (`function Row({ doc }: { doc: DocumentItem })`), out of React state (`useState<DocumentItem>()`), or takes the field itself with a pattern (`const { kind } = doc`).
 - Members of an enum imported from such a file: `Status.Active`.
+- Keys of an object that such a file declares as a constant, with or without `as const` or `satisfies`: `ROUTES.cart` of `export const ROUTES = { home: '/', cart: '/cart' } as const`.
 - Members of a class imported from such a file: its fields, methods and getters on a value typed with it (`cart.total()` where `cart: Cart`) or made by it (`const cart = new Cart()`), and its static ones on the class itself (`Cart.of()`).
 - Fields given or left out by an object written by hand, when the file names its type and imports it from such a file. The type is on the variable (`const line: Line = { sku, total }`), on the parameter that the object is the default of, or is what the function returns.
 - The same for an object in an array or inside another object (`quote: { lines: [{ ... }] }`), as far as the declarations name the types.
@@ -1000,6 +1002,7 @@ co-op reads the file as it would be after the edit, and the files this checkout 
 - A member used on the element of a list or array in `for (var line : order.lines())` or `foreach (var line in order.Lines)`, when the declaration gives its element type.
 - In C#, also what an initializer sets: `new Ledger { Name = "a" }`.
 - An `@Override` or `override` of a method that is gone.
+- In Java, a method that a class here has from the class it is made on, when it is called as `check(order)`, `this.check(order)` or `super.check(order)`, in the class that is made on it or in one made on that. co-op says nothing when the class writes an interface beside that one, when a class of the file has a method of that name, when a static import brings one, when two of the classes around the place have a base, or in `new Other() { ... }`.
 
 **Rust**
 
@@ -1011,7 +1014,7 @@ co-op reads the file as it would be after the edit, and the files this checkout 
 
 **Java, C# and Rust**
 
-- Members of what a field or a method of this repository is declared to give: `shelf.find("a").reserved`, `var ledger = await shelf.Find("a")`, `open()?.ledger`. The teammate's version has to declare the same there.
+- Members of what a field, a method or a Java enum constant of this repository is declared to give: `shelf.find("a").reserved`, `Status.PAID.label()`, `var ledger = await shelf.Find("a")`, `open()?.ledger`. The teammate's version has to declare the same there.
 - A method that has become required by the interface, abstract class or trait that a class or an `impl` is made on.
 - Calls with a number of arguments that no form of the function takes any more.
 
@@ -1023,7 +1026,7 @@ It compares syntax, and is narrow on purpose: where the text alone does not tell
 
 - A type or a result that changed under the same name. The compiler tells you that.
 - What is on `main` already. co-op compares with work that is not merged yet, so on a branch that stays open for days, merge `main` often and build. Only `coop adopt` looks at `main` too, when [the teammate's branch starts from a newer one](#rarer-cases-when-you-take-his-version).
-- A teammate's file that does not parse at that moment, or that has an `export *` itself.
+- A teammate's file that does not parse at that moment.
 - A declaring file that both sides changed, unless he moved or deleted it. The [trial merge](#unmerged-code-on-request) speaks only when the two changes collide. If they merge, your agent may hear nothing of a name that is gone.
 - A caller that a teammate never updated, when both of you end your turns within a minute of his last change and he has not committed it. The next edit after that minute tells you.
 - A declaring file that a teammate changed on a newer `main` than your clone has: the version their change starts from is not here. `git fetch` brings it.
@@ -1039,6 +1042,7 @@ It compares syntax, and is narrow on purpose: where the text alone does not tell
 - A name that reaches the code through an inferred type (`const doc = load()`).
 - A name that an index passes on by name (`export { size } from './format'`), when he removed it from `format.ts` and left that line: his own branch does not build then.
 - A member of a class, except those of TypeScript and Python above.
+- A name that is gone from a teammate's file that has an `export *` or an `import *` itself, or in Python a `__getattr__` of the module: it may come from there. What is in a class, an enum or a type that the file itself declares is compared all the same.
 
 **TypeScript and JavaScript**
 
@@ -1072,7 +1076,8 @@ It compares syntax, and is narrow on purpose: where the text alone does not tell
   - It is only declared (`declare class`), shares its name with an interface or a namespace, or its file gives it more from outside (`Object.assign(Cart.prototype, more)`).
 - A member of a class that became `private` or `protected`, and a parameter that a method now requires.
 - A member read on a field that the class has from its base class (`this.cart.total()`), on a value typed with type arguments (`box: Box<Item>`), or after a check that may say more of the value than its type (`cart instanceof Order`, `isOrder(cart)`).
-- A member of an enum that is only declared (`declare enum`), is written in two parts, shares its name with a namespace, or became something else, such as an object.
+- A member of an enum that is only declared (`declare enum`), is written in two parts, shares its name with a namespace, or became something else, such as a type or the result of a call.
+- A key of a constant object whose text does not tell every key it has: with a spread, a computed key, a type of its own (`const ROUTES: Routes = { ... }`, `as Routes`), made by a call, or that its file adds to (`ROUTES.cart = 1`, `Object.assign(ROUTES, more)`). Also the keys of an object inside it (`ROUTES.shop.cart`), `ROUTES['cart']`, and a key taken with a pattern (`const { cart } = ROUTES`).
 
 **Python**
 
@@ -1082,9 +1087,10 @@ It compares syntax, and is narrow on purpose: where the text alone does not tell
   - It is a method of a dataclass or of a pydantic model: of these only the fields are compared.
   - The class has a `__new__`, `__getattr__` or `__slots__`, an `if` or a loop in its body, or it or its file makes attributes by code (`setattr()`, `__dict__`).
   - His version of the class still uses it on `self`, or something else in that file sets it (`loan.due = None`).
-  - Your code asks first (`hasattr()`, `getattr()` or `isinstance()` in the same function), or catches the `AttributeError`.
+  - Your code asks first (`hasattr()`, `getattr()`, `isinstance()`, `type() is` / `type() ==`, or `match` with a class pattern in the same function), or catches the `AttributeError`.
   - Its name starts with `_`.
-- A name that is assigned twice.
+- A name that is assigned twice, unless it is gone altogether.
+- In a file with an `import *` or a `__getattr__` of the module: a class above the `import *`, every class when the file writes names by code (`globals()[name] = ...`, `setattr(sys.modules[__name__], ...)`), and a parameter that a function no longer has.
 - A field that a dataclass now requires, in a call that makes one without it.
 - A name or a file that is gone, when its import is in a `try` whose `except` catches `ImportError`.
 
@@ -1290,7 +1296,7 @@ Any repository works, because co-op tries real git merges on whole files. How mu
 
 **TypeScript and JavaScript**
 
-- co-op follows relative paths, `index` files, re-exports (`export * from`, `export { a as b } from`) and default exports. Also `require('./a')` and `import('./a')` with a literal path, and the names in `const { load } = await import('./a')` inside a function or block.
+- co-op follows relative paths, `index` files, re-exports (`export * from`, `export { a as b } from`) and default exports. Also `require('./a')` and `import('./a')` with a literal path, and the names in `import('./a').Row`, in `(await import('./a')).load()`, and, inside a function or block, in `const { load } = await import('./a')`.
 - It follows the `baseUrl` and `paths` of the nearest `tsconfig.json` or `jsconfig.json` above the file, with the configs it `extends` by a relative path or by the name of a package of the repository (`@repo/typescript-config/nextjs.json`), not of one in `node_modules`. A path there that starts with `${configDir}` begins at the folder of that nearest config. When it has neither, those of the first config beside it or in `.nuxt/` that it `references` (`./tsconfig.app.json`, `./.nuxt/tsconfig.app.json`).
 - After those, it looks for a package of the repository by its name (`@acme/ui`, from any `package.json` below the root). The import leads to the file its `exports`, `types` or `main` name. When that file is built and not in git, it leads to the package's `src/index` or `index`.
 - An import of `@acme/ui` leads nowhere when the nearest `package.json` that asks for it does so by a version or a tag (`^2.0.0`, `latest`) and is in no workspace with it, as in an example: the published version is installed there, and its code here is not looked at. Workspaces are read from `workspaces` in a `package.json` and `packages:` in a `pnpm-workspace.yaml`. Where co-op cannot read them, or the package is `private`, the import leads to the one here.
@@ -1357,6 +1363,7 @@ There is one card per file, one row per declaration, and an arrow for "uses". Yo
 
 "The same code" is what [a stop](#when-an-edit-is-stopped) goes by. It is the same declaration, a class and one of its members, or a whole file and anything in it. At least one of the two has to be changing it, not only planning to.
 
+- **Code added below a blank line** counts as next to the declaration under it, not to the one above. Git also conflicts there when the teammate deleted the one above, or added something at the same place. Without code sharing the edit may not be stopped for that.
 - **Many changes in one file.** The board names at most 24 declarations of a file. Past that a stop goes by the whole file.
 - **A change that is a commit both branches have**, such as one your branch was started from, is not an overlap. Nor is a commit you made in this clone, on your branch or on a lower one of its stack, and have since amended or rebased, when a teammate still has the old one.
 - **All overlaps count**, also when the picture has no room for everything. Past 100 the list says how many more there are.
@@ -1450,7 +1457,7 @@ co-op never writes your secret to disk, never shows it, and never sends it to an
 - User and branch names, and file paths.
 - The addresses of the repositories people were invited to, without any user or password in them. Of the others, only a hash.
 - Names of the declarations (functions, classes and so on) that changed in TypeScript, JavaScript, Python, Go, Java, C# and Rust files. They come from the [code graph](#the-code-graph), and never include a name shaped like a key or a token. For any other file, for a file whose name says it holds secrets, and for one [that a git filter keeps in another form](#files-that-a-git-filter-keeps-in-another-form), only its path.
-- The ids (hashes) of a branch's own newest commits, at most 50, and which of them last changed each file; with a request for a teammate's version, to try the merge or to take it, also that of the commit of `main` the branch starts from, and with the answer that of the newest of your commits that this `main` has.
+- The ids (hashes) of a branch's own newest commits, at most 50, and which of them last changed each file, and when; with a request for a teammate's version, to try the merge or to take it, also that of the commit of `main` the branch starts from, and with the answer that of the newest of your commits that this `main` has.
 - Whose work a branch is built on, or is taking at that moment, with the name of the branch it was taken from.
 - Plans, task lists and the current prompt, unless switched off. With a plan that names files, unless a subagent wrote it, goes a short hash of its session's id, by which co-op knows a session's own plan in another worktree. co-op never sends the id itself.
 - Decisions and notes.
@@ -1741,7 +1748,7 @@ docker compose -f deploy/compose.yml exec relay coop-server invite maya --repo g
 The invite then says `wss://relay.example.com`. The relay itself is not reachable from outside, only through Caddy. Both containers come back after a restart, and the database is in the volume `coop_board`. To see that the relay works: `docker compose -f deploy/compose.yml ps` says `healthy` for it while it answers `/health`, and `caddy` starts only once it does.
 
 - **The log:** `docker compose -f deploy/compose.yml logs relay`. It warns about plain WebSocket all the same, since the relay cannot know that it is behind Caddy.
-- **The image alone:** `docker build -f deploy/Dockerfile -t coop-relay .` makes it. It listens on 7667, keeps its database in `/data`, and lets in only people who were invited.
+- **The image alone:** `docker build -f deploy/Dockerfile -t coop-relay .` makes it. It listens on 7667, keeps its database in `/data`, and lets in only people who were invited. Set another port and the certificate through the environment (`COOP_PORT`, `COOP_TLS_CERT` and `COOP_TLS_KEY`), since the check behind `healthy` does not see options given to `coop-server`.
 - **In Kubernetes:** a Service named `coop` sets `COOP_PORT` to a `tcp://` address, so start the relay with `--port 7667` (which wins over `COOP_PORT`), or set `enableServiceLinks: false` for the pod.
 
 ### Backup
@@ -1832,7 +1839,7 @@ node packages/server/dist/coop-server.cjs --host 0.0.0.0 \
   --tls-key /etc/letsencrypt/live/relay.example.com/privkey.pem
 ```
 
-- **The two files** are PEM: the certificate chain and its private key (`COOP_TLS_CERT`, `COOP_TLS_KEY`). The relay does not start if only one is given, if one cannot be read, or if they are not a pair.
+- **The two files** are PEM: the certificate chain and its private key (`COOP_TLS_CERT`, `COOP_TLS_KEY`). Of the files of Let's Encrypt, these are `fullchain.pem` and `privkey.pem`. `cert.pem` has the certificate without the one that signed it: a browser mostly opens such a relay, and co-op cannot. The relay starts with it all the same, and its log and `install` say so. The relay does not start if only one is given, if one cannot be read, or if they are not a pair.
 - **Each plugin's address** then starts with `wss://` and names a host the certificate is for: `wss://relay.example.com:7667`.
 - **The relay is [a service](#the-relay-as-a-service).** Give `install` the same two options, and `--address`. On Windows they go into the `$options` of [the task](#on-each-system).
 - **In PowerShell**, write the command on one line, without the `\`.

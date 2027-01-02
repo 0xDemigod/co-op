@@ -3,7 +3,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { LIMITS } from '@coop/protocol';
-import { bareAddress, roomFor, writtenAddress } from '../../daemon/src/git.ts';
+import { bareAddress, roomFor, splitRemote, writtenAddress } from '../../daemon/src/git.ts';
 
 /** Opens the relay's database, shared by a running relay and the commands. Only its owner can read it, also when an older relay made it. */
 export function openDatabase(path: string): DatabaseSync {
@@ -49,6 +49,35 @@ function personName(raw: string): string {
 /** An address a person could write: a host and a path, something with a scheme, or an scp-like `git@host:path`. */
 const looksLikeAddress = (part: string): boolean => bareAddress(part) || part.includes(':');
 
+/**
+ * What an address on Azure DevOps names: a repository is `org/project/repo` (over ssh too, as `v3/org/project/repo`),
+ * and `org/_git/repo` is the same repository that is written `org/repo/repo`. Its page in the browser is below that
+ * (`org/project/_git/repo/pullrequest/12`), and a project or an organization alone names no repository: both are to be
+ * refused, the page with the address to write instead. Null for an address of another host.
+ */
+function azureAddress(url: string): { write: string; page: boolean } | null {
+  const remote = splitRemote(bareAddress(url) ? `https://${url}` : url);
+  if (!remote) return null;
+  const host = remote.host.toLowerCase();
+  const known = ['dev.azure.com', 'ssh.dev.azure.com', 'vs-ssh.visualstudio.com'].includes(host);
+  // An organization is named by the host of its own: `acme.visualstudio.com`.
+  const organization = known ? undefined : /^([^.]+)\.visualstudio\.com$/.exec(host)?.[1];
+  if (!known && !organization) return null;
+  const parts = remote.path.replace(/\.git$/i, '').toLowerCase().split('/').filter((part) => part !== '');
+  // An organization of its own is in the host, and over ssh the path starts with `v3`.
+  const path = organization
+    ? [organization, ...(parts[0] === 'defaultcollection' ? parts.slice(1) : parts)]
+    : remote.ssh && parts[0] === 'v3'
+      ? parts.slice(1)
+      : parts;
+  // `org/_git/repo` has the name of the repository twice: once as the project, once as the repository.
+  const git = path.indexOf('_git');
+  const [org, project, repo] = git === 1 ? [path[0], path[2], path[2]] : git === 2 ? [path[0], path[1], path[3]] : [path[0], path[1], path[2]];
+  // What starts with `_` there is a page of the project: `_workitems/edit/12`.
+  if (!org || !project || !repo || (git < 0 && !remote.ssh && repo.startsWith('_'))) return { write: '', page: false };
+  return { write: `dev.azure.com/${org}/${project}/${repo}`, page: path.length !== (git === 2 ? 4 : 3) };
+}
+
 /** The board a `--repo` stands for, named as `coop status` names it. */
 function boardOf(repo: string): string {
   const url = repo.trim();
@@ -60,7 +89,11 @@ function boardOf(repo: string): string {
   if (!local && url.split(/[,\s]+/).filter(looksLikeAddress).length > 1) {
     throw new Error('--repo takes one repository: write --repo again for each of them');
   }
-  if (!local && !((bareAddress(url) || url.includes(':')) && /^[^/]+\/./.test(board))) {
+  // A whole `git clone ...` command, or an address in the curly quotes of a chat.
+  // A space further on is fine: Azure DevOps has projects with one.
+  const start = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/:]/, 1)[0] ?? '';
+  const noAddress = /\s/.test(start) || /^[\u2018-\u201f]|[\u2018-\u201f]$/.test(url);
+  if (!local && (noAddress || !((bareAddress(url) || url.includes(':')) && /^[^/]+\/./.test(board)))) {
     throw new Error('--repo is not the address of a repository: write it as in `git remote get-url origin`, for example github.com/acme/shop');
   }
   const [host = '', ...path] = board.split('/');
@@ -86,6 +119,16 @@ function boardOf(repo: string): string {
     // On gitlab.com a group can hold groups, so a repository has two parts or more, never an owner alone.
     if (host === 'gitlab.com' && path.length < 2) {
       throw new Error('--repo is not the address of a repository: write it as in `git remote get-url origin`, for example github.com/acme/shop');
+    }
+    // On Azure DevOps a page of a repository and a project of its own are refused, as on the hosts above.
+    const azure = azureAddress(url);
+    if (azure) {
+      if (!azure.write) throw new Error('--repo is not the address of a repository: write it as in `git remote get-url origin`, for example github.com/acme/shop');
+      if (azure.page) throw new Error(`--repo is not the address of a repository: write ${azure.write}`);
+    }
+    // On a Bitbucket Server a repository is `scm/project/repo` to git, and `projects/PROJECT/repos/cart` is its page in the browser.
+    if ((path[0] === 'projects' || path[0] === 'users') && path[2] === 'repos' && path[3]) {
+      throw new Error(`--repo is not the address of a repository: write ${host}/${path[0] === 'projects' ? path[1] : `~${path[1]}`}/${path[3]}`);
     }
   }
   return board;

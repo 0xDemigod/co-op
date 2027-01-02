@@ -7,7 +7,7 @@
  * and never say the same thing twice to the same session.
  */
 import { TOP_LEVEL, splitNodeId, symbolsOverlap } from '@coop/graph/model';
-import { LIMITS, visible, type BuiltOn, type Decision, type Light, type Note, type Presence } from '@coop/protocol';
+import { LIMITS, changedAt as lastChange, visible, type BuiltOn, type Decision, type Light, type Note, type Presence } from '@coop/protocol';
 import { secretFile } from './git.ts';
 import type { Trial, TrialConflict } from './merge.ts';
 import type { PushedBranch } from './pushed.ts';
@@ -73,11 +73,11 @@ export function hitsOn(path: string, peers: Iterable<Presence>, now: number): Hi
   for (const peer of peers) {
     for (const light of peer.lights) {
       if (light.path !== path) continue;
-      const active = light.kind === 'edit' && peer.online && light.touchedAt > 0 && now - light.touchedAt < ACTIVE_WINDOW_MS;
+      const active = light.kind === 'edit' && peer.online && light.touchedAt > 0 && now - lastChange(light) < ACTIVE_WINDOW_MS;
       hits.push({ peer, light, active });
     }
   }
-  return hits.sort((a, b) => b.light.touchedAt - a.light.touchedAt);
+  return hits.sort((a, b) => lastChange(b.light) - lastChange(a.light));
 }
 
 const key = (kind: 'gate' | 'note' | 'read' | 'plan', path: string, hit: Hit) => `${kind}|${path}|${hit.peer.clientId}`;
@@ -222,7 +222,7 @@ function describe(hit: Hit, now: number, session?: SessionState, stop = false): 
 }
 
 function who(peer: Presence, light: Light, now: number): string {
-  const when = light.touchedAt > 0 ? `, edited ${ago(now - light.touchedAt)} ago` : '';
+  const when = light.touchedAt > 0 ? `, edited ${ago(now - lastChange(light))} ago` : '';
   return `${peer.user} (branch ${peer.branch || 'unknown'}${when}${peer.online ? '' : ', offline now'})`;
 }
 
@@ -325,6 +325,11 @@ const MID_CHANGE = `they are still mid-change: run it once more after your own l
 
 /** What git needs for two changes to merge: said wherever an agent is about to write next to someone. */
 export const MERGE_RULE = 'Two changes to a file merge only when they are identical or at least one unchanged line apart.';
+
+/** The part of `noteTrial` that is the same for every file: an agent is told it once (#1070). */
+export const TRIAL_RULE = `${MERGE_RULE} If your change can live on other lines, move it; where you need the same thing they wrote, copy it exactly. `;
+/** The opposite, of a conflict that is not with what was changed here: after this, the rule is said again. */
+export const LEAVE_LINES = 'leave those lines as you took them';
 
 /**
  * The agent is about to modify `path`; `targets` are the declarations the edit
@@ -571,7 +576,7 @@ export interface NearHit {
   relation: 'uses' | 'usedBy';
 }
 
-const MAX_NEAR_LINES = 3;
+const MAX_NEAR_PLACES = 3;
 
 /** Names that the file at `path` here and a teammate's unmerged `source` (the same file, or one of its package) both add. */
 export interface Clash {
@@ -911,8 +916,8 @@ export function holdAdded(session: SessionState, added: Added[], said: string): 
 /**
  * Changes one step away in the code graph: not the same code, so never a stop,
  * but the place where two branches that merge cleanly still break each other.
- * One line for all of a teammate's declarations in a file that stand in the same relation to
- * the one being edited; each declaration once per session.
+ * One line for all that use the one being edited, whoever is changing them, and one for all it uses;
+ * each of theirs once per session.
  */
 export function noteNear(session: SessionState, path: string, hits: NearHit[], now: number): string | undefined {
   const groups = new Map<string, NearHit[]>();
@@ -922,7 +927,7 @@ export function noteNear(session: SessionState, path: string, hits: NearHit[], n
     if (session.seen.has(seen)) continue;
     const key = `${hit.mine}|${hit.relation}|${hit.light.path}|${hit.peer.clientId}`;
     const group = groups.get(key);
-    if (!group && groups.size >= MAX_NEAR_LINES) {
+    if (!group && groups.size >= MAX_NEAR_PLACES) {
       cut = true;
       continue;
     }
@@ -930,17 +935,26 @@ export function noteNear(session: SessionState, path: string, hits: NearHit[], n
     if (group) group.push(hit);
     else groups.set(key, [hit]);
   }
-  const lines = [...groups.values()].map((group) => {
+  // For each declaration edited, and each direction: where the other end is, and who is changing it there.
+  const lines = new Map<string, { mine: string; uses: boolean; places: Map<string, string[]> }>();
+  for (const group of groups.values()) {
     const { mine, relation, peer, light } = group[0] as NearHit;
     const names = group.map((hit) => hit.theirs).filter(Boolean);
-    const their = names.length ? `${nameList(names)} in ${safeName(light.path)}` : safeName(light.path);
-    const by = who(peer, light, now);
-    return relation === 'uses'
-      ? `coop: \`${mine}\`, which you are editing, uses ${their}, which ${by} is changing. Your copy has ${names.length > 1 ? 'them as they were' : 'it as it was'} before their change.`
-      : `coop: \`${mine}\`, which you are editing, is used by ${their}, which ${by} is changing. Their copy will not have your change: keep how \`${mine}\` is used compatible, or tell your user.`;
+    const there = names.length ? `${nameList(names)} in ${safeName(light.path)}` : safeName(light.path);
+    const since = light.touchedAt > 0 ? now - lastChange(light) : 0;
+    const by = `${fromName(peer)}${since < ACTIVE_WINDOW_MS ? '' : `, edited ${ago(since)} ago`}${peer.online ? '' : ', offline now'}`;
+    const line = lines.get(`${mine}|${relation}`) ?? { mine, uses: relation === 'uses', places: new Map<string, string[]>() };
+    lines.set(`${mine}|${relation}`, line);
+    line.places.set(there, [...(line.places.get(there) ?? []), by]);
+  }
+  if (!lines.size) return undefined;
+  const said = [...lines.values()].map(({ mine, uses, places }) => {
+    const where = [...places].map(([there, by]) => `${there} (${by.join('; ')})`).join(', ');
+    return uses
+      ? `coop: \`${mine}\` uses ${where}, which they are changing: your copy is from before that.`
+      : `coop: \`${mine}\` is used by ${where}, which they are changing without your version: keep how \`${mine}\` is used compatible, or tell your user.`;
   });
-  if (cut) lines.push(`coop: more related changes exist; see them with: coop graph ${shellPath(path)}`);
-  return lines.length ? lines.join('\n') : undefined;
+  return said.join('\n') + (cut ? ` More: coop graph ${shellPath(path)}` : '');
 }
 
 /**
@@ -993,7 +1007,7 @@ function planOverlapText(session: SessionState, overlaps: PlanOverlap[], now: nu
     const who = near.shown.map((hit) =>
       hit.light.kind === 'intent'
         ? `${hit.peer.user} plans to change it`
-        : `${hit.peer.user} ${hit.peer.online ? 'has' : 'had'} unmerged changes${hit.light.touchedAt > 0 ? ` (edited ${ago(now - hit.light.touchedAt)} ago)` : ''}`,
+        : `${hit.peer.user} ${hit.peer.online ? 'has' : 'had'} unmerged changes${hit.light.touchedAt > 0 ? ` (edited ${ago(now - lastChange(hit.light))} ago)` : ''}`,
     );
     return `- ${o.path}: ${who.join('; ')}${near.more ? `; and ${near.more} more teammates` : ''}`;
   });
@@ -1057,7 +1071,7 @@ const MAX_TEAM_FILES = 4;
 export function noteTeam(session: SessionState, peers: Iterable<Presence>, isBoth: (light: Light) => boolean = () => false, clashes: ReadonlySet<string | null> = new Set()): string | undefined {
   const isTried = (peer: Presence) => peer.online && peer.code;
   const rank = (peer: Presence) => (peer.lights.some((light) => light.kind === 'edit' && isBoth(light)) ? (isTried(peer) ? 1 : 0) : peer.online ? 2 : 3);
-  const last = (peer: Presence) => Math.max(0, ...peer.lights.map((light) => (light.kind === 'edit' ? light.touchedAt : 0)));
+  const last = (peer: Presence) => Math.max(0, ...peer.lights.map((light) => (light.kind === 'edit' ? lastChange(light) : 0)));
   const there = [...peers].filter((peer) => peer.online || peer.lights.some((light) => light.kind === 'edit')).sort((a, b) => rank(a) - rank(b) || last(b) - last(a));
   if (there.length === 0) return undefined;
   const lines = there.slice(0, MAX_TEAM_SHOWN).map((peer) => {
@@ -1342,13 +1356,13 @@ export function noteTrial(
   if (between !== undefined) {
     return (
       `coop: the version of ${path} you took from ${between} does not merge with ${user}'s unmerged version: ${count} conflict${count === 1 ? '' : 's'}, in ${where.join('; ')}${more}. ` +
-      `That is between those two versions, not your change: leave those lines as you took them, since copying ${user}'s would undo that work${main ? `. It is ${user}'s to solve, when they merge main. ` : ', and say in your final answer that the two conflict there. '}` +
+      `That is between those two versions, not your change: ${LEAVE_LINES}, since copying ${user}'s would undo that work${main ? `. It is ${user}'s to solve, when they merge main. ` : ', and say in your final answer that the two conflict there. '}` +
       `Both sides of each conflict: coop merge-check ${shellPath(path)}`
     );
   }
   return (
     `coop: ${path} as you have it now would not merge with ${user}'s unmerged version: ${count} conflict${count === 1 ? '' : 's'}, in ${where.join('; ')}${more}. ` +
-    `${MERGE_RULE} If your change can live on other lines, move it; where you need the same thing they wrote, copy it exactly. ` +
+    TRIAL_RULE +
     `Both sides of each conflict: coop merge-check ${shellPath(path)}` +
     // Unlike at a stop, the change is on disk: `coop adopt` refuses while it conflicts.
     (adopt === 'first' || adopt === 'theirs'

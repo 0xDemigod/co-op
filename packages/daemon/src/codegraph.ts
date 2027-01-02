@@ -29,6 +29,9 @@ const MAX_PLAN_NAMES = 60;
 /** Names that a browser, a test runner or TypeScript may give: a file that no longer declares one can have theirs. */
 const AMBIENT = /^(document|location|history|(local|session)Storage|(request|cancel)AnimationFrame|XMLHttpRequest|Node|Element|HTML\w*|\$|jQuery|describe|it|test|expect|jest|vi|(before|after)(Each|All)?|Awaited|NoInfer|Partial|Required|Readonly|Record|Pick|Omit|Exclude|Extract|NonNullable|Parameters|ReturnType)$/;
 
+/** Python code that writes names of its own module: any class in it may be another one by then. */
+const WRITES_NAMES = /\b(globals|locals|vars)\(\)\s*(\[[^\]\n]*\]\s*=(?!=)|\.update\()|\bsys\.modules\[\s*__name__\s*\]/;
+
 /** What one symbol being edited is connected to. */
 export interface Relations {
   symbol: string;
@@ -1028,16 +1031,20 @@ export class LocalGraph {
     const has = (one: FileInfo, name: string) => one.symbols.some((symbol) => symbol.name === name);
     if (type === name) return uses.some((item) => item.imported === name && !stands(item));
     if (!this.complete) return false;
+    // While every version of `source` declares the type, one of that name in another file is another (each crate has its `Config`), with members of its own.
+    const sole = versions.every(({ file, one }) => file !== source || has(one, type));
+    const its = versions.filter(({ file, one }) => file === source || !sole || !has(one, type));
     // `type Level = Stock<u32>`: its members are those of the other.
-    if (versions.some(({ one }) => one.symbols.some((symbol) => symbol.name === type && symbol.kind === 'type'))) return false;
+    if (its.some(({ one }) => one.symbols.some((symbol) => symbol.name === type && symbol.kind === 'type'))) return false;
     if (TRAIT_NAMES.has(last) || !versions.some(({ file, one }) => file === source && has(one, type))) return false;
     // A variant is written in the enum, or nowhere: a derive that co-op does not know gives the type functions, not variants.
-    if (versions.some(({ one }) => has(one, name) || has(one, `${type}.deref`) || (one.open?.includes(type) && !(one.variants?.some((each) => rootSymbol(each) === type) && variants().has(name))) || one.symbols.some((owner) => owner.kind === 'interface' && has(one, `${owner.name}.${last}`)))) return false;
+    if (its.some(({ one }) => has(one, name) || has(one, `${type}.deref`) || (one.open?.includes(type) && !(one.variants?.some((each) => rootSymbol(each) === type) && variants().has(name))))) return false;
+    if (versions.some(({ one }) => one.symbols.some((owner) => owner.kind === 'interface' && has(one, `${owner.name}.${last}`)))) return false;
     // A trait gives more functions than an `impl` of it writes: those of one of this repository are known by name, of another (`Iterator`) not.
-    const traits = versions.flatMap(({ one }) => one.bases?.[type] ?? []).filter((trait) => !PLAIN_TRAITS.test(trait));
+    const traits = its.flatMap(({ one }) => one.bases?.[type] ?? []).filter((trait) => !PLAIN_TRAITS.test(trait));
     const known = (trait: string): boolean => versions.some(({ one }) => one.symbols.some((symbol) => symbol.name === trait && symbol.kind === 'interface')) || this.graph.find(trait, 200).some((id) => this.graph.symbol(id)?.kind === 'interface');
     if (!traits.every(known)) return false;
-    const elsewhere = [`${type}.${last}`, `${type}.deref`].flatMap((name) => this.graph.find(name)).some((id) => !id.startsWith(`${source}#`));
+    const elsewhere = [`${type}.${last}`, `${type}.deref`].flatMap((name) => this.graph.find(name, 200)).some((id) => !id.startsWith(`${source}#`) && !(sole && this.graph.symbol(nodeId(splitNodeId(id).path, type))));
     return !elsewhere && !this.graph.find(last, 200).some((id) => this.graph.symbol(id.slice(0, id.lastIndexOf('.')))?.kind === 'interface');
   }
 
@@ -1255,8 +1262,7 @@ export class LocalGraph {
     if (!texts) return true;
     for (const text of texts) {
       const info = this.inspect(path, text, 'exports');
-      // What a file gives through CommonJS is not read.
-      if (!info?.namedExports || info.namedExports.has(name) || info.namedExports.has('?') || /\bexports\b|\bexport =/.test(text)) return true;
+      if (!info?.namedExports || info.namedExports.has(name) || info.namedExports.has('?') || /\bexport =/.test(text)) return true;
       // `ui.Button`: what the file behind `export * as ui from './ui'` gives.
       const [space, member] = name.split('.');
       if (member) {
@@ -1280,13 +1286,16 @@ export class LocalGraph {
     return this.graph.resolve(path, from, new Set([...among].filter((file) => file !== next)), true) ?? next;
   }
 
-  /** Only report names present here and absent there, `open(id)` when `open` is there and takes no such call any more, and in Python `open(id=)` when it has no such parameter and `open(id)` when it takes fewer by position. A star re-export could still supply a name. */
+  /** Only report names present here and absent there, `open(id)` when `open` is there and takes no such call any more, and in Python `open(id=)` when it has no such parameter and `open(id)` when it takes fewer by position. A star re-export could still supply a name, but not what is in a type that both versions write themselves. */
   removed(path: string, here: string, there: string, imports: ImportInfo[]): string[] {
     const was = this.inspect(path, here, 'exports');
     const before = was?.namedExports;
     const now = this.inspect(path, there, 'exports');
     const after = now?.namedExports;
-    if (!before || !after || after.has('*')) return [];
+    if (!before || !after) return [];
+    const isOpen = after.has('*');
+    // In Rust a member is a name of the file too.
+    if (isOpen && (path.endsWith('.rs') || WRITES_NAMES.test(here + there))) return [];
     const missing = new Set<string>();
     const fits = (form: Form, count: number): boolean => form.min <= count && count <= form.max;
     for (const { imported, calls = [], heir, spaces } of imports) {
@@ -1301,7 +1310,7 @@ export class LocalGraph {
         missing.add(`${imported}(${old.params.join(', ')})`);
       }
     }
-    for (const item of imports) {
+    for (const item of isOpen ? [] : imports) {
       const [old, next] = [was?.signatures?.get(item.imported)?.args, now?.signatures?.get(item.imported)?.args];
       if (!old || !next) continue;
       for (const call of taken(old, item)) {
@@ -1315,7 +1324,7 @@ export class LocalGraph {
       // `export { default } from './Row'` may be a default export of the file itself now.
       if (imported === 'default' || !before.has(imported) || !inSpaces(was, imported, spaces)) continue;
       if (!after.has(imported)) {
-        if (!indirect || index) missing.add(imported);
+        if (!isOpen && (!indirect || index)) missing.add(imported);
         // In JavaScript a class also has what its code gives it: `this.total = 0`.
       } else if (!/\.[cm]?jsx?$/.test(path)) {
         const [had, has] = [was?.signatures?.get(imported)?.shape?.required, now?.signatures?.get(imported)?.shape?.required];
@@ -1563,18 +1572,26 @@ export class LocalGraph {
       const body = old.trim().length;
       let at = text.indexOf(old);
       if (at < 0) return null;
-      const was = old.split('\n');
-      const now = String(edit.now ?? '').replace(/\r\n/g, '\n').split('\n');
-      let kept = 0;
-      while (kept < was.length && was[kept] === now[kept]) kept++;
-      // The text it replaces is all still there, around what it adds.
-      const inserts = now.length > was.length && was.slice(kept).every((line, i) => line === now[now.length - was.length + kept + i]);
       while (at >= 0) {
-        ranges.push([lineOf(at + lead), lineOf(at + lead + body - 1)]);
+        // In whole lines, with three of those below: git puts what is added as far down as it goes.
+        const rest = text.slice(at + old.length).trimEnd().split('\n', 4).join('\n');
+        const was = (old + rest).split('\n');
+        const now = (String(edit.now ?? '').replace(/\r\n/g, '\n') + rest).split('\n');
+        let kept = 0;
+        while (kept < was.length && was[kept] === now[kept]) kept++;
+        // The text it replaces is all still there, around what it adds.
+        const inserts = now.length > was.length && was.slice(kept).every((line, i) => line === now[now.length - was.length + kept + i]);
+        const [first, last] = [lineOf(at + lead), lineOf(at + lead + body - 1)];
         const after = lineOf(at) + kept - 1;
+        const [above, below] = [lines[after - 1], lines[after]].map((line) => line?.trim() === '');
         // Not next to a blank line: git mostly merges what goes there, and that is where most of what is added goes.
-        const tight = after >= lines.length - 1 || ![lines[after - 1], lines[after]].some((line) => line?.trim() === '');
-        if (inserts && tight && betweenDeclarations(info, after, after + 1)) top = true;
+        if (inserts && (after >= lines.length - 1 || (!above && !below)) && betweenDeclarations(info, after, after + 1)) top = true;
+        // The comment of a declaration is outside it.
+        let under = after + 1;
+        while (first <= after && after < last && /^\s*(\/[/*]|\*|#)/.test(lines[under - 1] ?? '')) under++;
+        // Below a blank line it is next to the declaration under it only. The blank line counts when the text it replaces has it.
+        const apart = inserts && above && !below && betweenDeclarations(info, after, under);
+        ranges.push(apart ? [Math.max(first, after < last ? after : after + 1), under] : [first, last]);
         if (all !== true) break;
         at = text.indexOf(old, at + old.length);
       }

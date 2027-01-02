@@ -13,7 +13,7 @@ import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliDecompressSync } from 'node:zlib';
 import { Language, Parser, type Node, type Tree } from 'web-tree-sitter';
-import { classMembers, commonNames, declaredFields, enumMembers, freeNames, importedFields, importedPythonFields, pythonEnum, pythonFields, pythonMembers, pythonSignature, repeated, signatures } from './fields.ts';
+import { classMembers, commonNames, declaredFields, enumMembers, freeNames, importedFields, importedPythonFields, objectKeys, pythonEnum, pythonFields, pythonMembers, pythonSignature, repeated, signatures } from './fields.ts';
 import { extractGo } from './go.ts';
 import type { Check, FileInfo, ImportInfo, Signature, SymbolKind } from './model.ts';
 import { pythonModule } from './resolve.ts';
@@ -851,12 +851,13 @@ function extract(root: Node, check?: Check): FileInfo {
     const shapes = declaredFields(root);
     const asked = signatures(root, shapes);
     const enums = enumMembers(root);
+    const objects = objectKeys(root);
     const classes = classMembers(root);
     info.signatures = new Map();
     info.enums = new Map();
     for (const name of info.namedExports.keys()) {
       const local = Object.hasOwn(info.exportAliases, name) ? info.exportAliases[name]! : name;
-      const members = enums.get(local) ?? classes.get(local)?.statics;
+      const members = enums.get(local) ?? classes.get(local)?.statics ?? objects.get(local);
       if (members) info.enums.set(name, members);
       info.namedExports.set(name, (classes.has(local) ? classes.get(local)?.fields : shapes.get(local)) ?? null);
       const signature = asked.get(local);
@@ -866,7 +867,9 @@ function extract(root: Node, check?: Check): FileInfo {
     const main = info.defaultExport && asked.get(info.defaultExport);
     if (main) for (const name of ['default', info.defaultExport!]) if (!info.namedExports.has(name)) info.signatures.set(name, main);
     for (const item of info.reexports) info.namedExports.set(item.exported, null);
-    if (!named(root).some((node) => node.type === 'export_statement')) for (const name of commonNames(root)) info.namedExports.set(name, null);
+    const isModule = named(root).some((node) => node.type === 'export_statement');
+    // `?`: what CommonJS gives is not compared behind an index. Its code says so: the word alone may be in a comment or a path, `from './exports/svg'`.
+    if (!isModule || /\bexports\b/.test(root.text)) for (const name of commonNames(root)) info.namedExports.set(isModule ? '?' : name, null).set('?', null);
     info.repeated = repeated(root);
   }
   return info;
@@ -968,6 +971,8 @@ function extractPython(root: Node, check?: Check): FileInfo {
     const [local = '', ...rest] = bases[0]?.split('.') ?? [];
     return bases.length === 1 && /^pydantic\.(\*\.)?BaseModel$/.test([standard.get(local), ...rest].join('.'));
   };
+  /** How many names are bound above the last `import *`. */
+  let above = 0;
   const visit = (block: Node, owner: string | null, top: boolean): void => {
     for (const statement of named(block)) {
       const node = statement.type === 'decorated_definition' ? statement.childForFieldName('definition') : statement;
@@ -988,6 +993,7 @@ function extractPython(root: Node, check?: Check): FileInfo {
         if (named(node).some((child) => child.type === 'wildcard_import')) {
           info.imports.push({ local: '*', imported: '*', from });
           info.reexports.push({ exported: '*', imported: '*', from });
+          above = info.namedExports?.size ?? 0;
           info.namedExports?.set('*', null);
         }
       } else if (check === 'imports') {
@@ -1010,6 +1016,8 @@ function extractPython(root: Node, check?: Check): FileInfo {
         if (!name) continue;
         if (top) add(info, owner ? `${owner}.${name}` : name, owner ? 'field' : 'type', statement, true, node, name);
         if (!owner) bind(name);
+      } else if (node.type === 'delete_statement') {
+        if (!owner) for (const id of node.descendantsOfType('identifier')) if (id && info.namedExports?.has(id.text)) bind(id.text);
       } else if (node.type === 'expression_statement') {
         for (const assignment of named(node)) {
           const names = pythonTargets(assignment);
@@ -1028,6 +1036,12 @@ function extractPython(root: Node, check?: Check): FileInfo {
     }
   };
   visit(root, null, true);
+  // Each class among them may be one that it brings.
+  for (const name of [...(info.namedExports?.keys() ?? [])].slice(0, above)) {
+    info.namedExports?.set(name, null);
+    info.enums?.delete(name);
+    info.classes?.delete(name);
+  }
   // What a loop, a `with ... as` and a `:=` bind outside every function and class.
   for (const node of check === 'exports' ? root.descendantsOfType(['for_statement', 'as_pattern_target', 'named_expression']) : []) {
     if (node && !isInner(node)) targetNames(node.childForFieldName('left') ?? node.childForFieldName('name') ?? node).forEach((name) => bind(name));

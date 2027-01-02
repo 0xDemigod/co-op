@@ -784,7 +784,7 @@ test('a real checkout gets in with an address and a secret given apart, and coop
   await says(alice, /^connected/);
   assert.match((await alice.coop('status')).stdout, /^user: +Alice$/m, 'the name teammates see, not the one set here');
   assert.match((await alice.coop('who')).stdout, /^coop: Alice on feat\/alice, /);
-  await says(bob, /your invite does not open this repository \(retrying; if this repository is your team's, ask whoever runs the relay to run `node ~\/\.coop\/coop-server\.cjs allow <the name you were invited under> --repo (\S+origin|<what the board: line says>)` there: this checkout then gets in by itself\)/);
+  await says(bob, /your invite does not open this repository \(retrying; if this is your own fork of [^;]+; if this repository is your team's, ask whoever runs the relay to run `node ~\/\.coop\/coop-server\.cjs allow <the name you were invited under> --repo (\S+origin|<what the board: line says>)` there: this checkout then gets in by itself\)/);
   assert.match((await bob.hook('Stop', { session: 'later' })).json.systemMessage, /does not open this repository\. If this repository is not your team's, nothing is missing: .*`claude plugin disable coop@coop --scope local`/);
   await command('remove', 'alice');
   await says(alice, /your invite was removed \(retrying; ask whoever runs the relay for a new invite, set it/);
@@ -1033,4 +1033,129 @@ test('one person cannot fill a board, and the others go on', async (t) => {
   store.exec("DELETE FROM presence WHERE client_id = 'client-many-0'");
   store.close();
   assert.equal((await join1x(t, relay, { token: maya })).first.t, 'welcome');
+});
+
+test('#962: a page of Azure DevOps or of a Bitbucket Server is refused with the address to write', async (t) => {
+  const { command } = folder(t);
+  assert.equal((await command('invite', 'maya', '--repo', SHOP, '--address', ADDRESS)).code, 0);
+  const before = (await command('people')).stdout;
+  for (const [repo, write] of [
+    ['https://dev.azure.com/acme/Web/_git/shop/pullrequest/12', 'write dev.azure.com/acme/web/shop\n'],
+    ['https://acme.visualstudio.com/Web/_git/shop/commits', 'write dev.azure.com/acme/web/shop\n'],
+    ['https://dev.azure.com/acme/_git/shop/pullrequest/12', 'write dev.azure.com/acme/shop/shop\n'],
+    ['https://bitbucket.example.com/projects/SHOP/repos/cart/browse', 'write bitbucket.example.com/shop/cart\n'],
+    ['https://dev.azure.com/acme/Web', 'not the address of a repository'],
+    ['https://dev.azure.com/acme/Web/_workitems/edit/12', 'write it as in `git remote get-url origin`'],
+    ['https://dev.azure.com/acme', 'not the address of a repository'],
+  ]) {
+    for (const cmd of [['invite', 'bob', '--repo', repo, '--address', ADDRESS], ['allow', 'maya', '--repo', repo]]) {
+      const refused = await command(...cmd);
+      assert.equal(refused.code, 1, `${cmd[0]}: ${repo}`);
+      assert.ok(refused.stderr.includes(write), `${cmd[0]}: ${repo}: ${refused.stderr}`);
+    }
+  }
+  assert.equal((await command('people')).stdout, before, 'nobody was added, and maya has no more repositories');
+  // These are addresses of repositories, and still work.
+  for (const [name, repo, board] of [
+    ['ana', 'https://acme@dev.azure.com/acme/Web/_git/shop', 'dev.azure.com/acme/web/shop'],
+    ['ben', 'git@ssh.dev.azure.com:v3/acme/Web/shop', 'dev.azure.com/acme/web/shop'],
+    ['cy', 'https://dev.azure.com/acme/_git/shop', 'dev.azure.com/acme/shop/shop'],
+    ['di', 'https://dev.azure.com/acme/Web/_git/shop?path=/src/cart.ts', 'dev.azure.com/acme/web/shop'],
+    ['ed', 'dev.azure.com/acme/web/shop', 'dev.azure.com/acme/web/shop'],
+    ['fay', 'https://bitbucket.example.com/scm/SHOP/cart.git', 'bitbucket.example.com/shop/cart'],
+    ['gus', 'ssh://git@bitbucket.example.com:7999/shop/cart.git', 'bitbucket.example.com/shop/cart'],
+  ]) {
+    const ok = await command('invite', name, '--repo', repo, '--address', ADDRESS);
+    assert.equal(ok.code, 0, `${repo}: ${ok.stderr}`);
+    assert.ok(ok.stderr.includes(`  ${board}\n`), `${repo}: ${ok.stderr}`);
+  }
+});
+
+test('a relay started by hand says what to do when --host is no address of this machine, or the port is not for this user', async (t) => {
+  const { dir } = folder(t);
+  const start = (...args) => run(process.execPath, [...args, '--invited-only', '--db', ':memory:'], { env });
+  // No machine has 203.0.113.5: that network is kept for examples. Nor does a name that ends in .invalid lead anywhere.
+  for (const host of ['203.0.113.5', 'relay.invalid']) {
+    const tried = await start(SERVER, '--host', host, '--port', '0');
+    assert.equal(tried.code, 1);
+    assert.match(tried.stderr, TIME);
+    assert.ok(tried.stderr.includes(`--host ${host} is not an address of this machine`), tried.stderr);
+    assert.match(tried.stderr, /--host 0\.0\.0\.0.*`invite`.*--address/);
+  }
+
+  // Which ports are kept for an administrator differs by system, so Node's answers are played here.
+  const refusing = (name, code) => {
+    writeFileSync(join(dir, name), code);
+    return ['--require', join(dir, name), SERVER];
+  };
+  const denied = (what, syscall) => `Object.assign(new Error('EACCES: permission denied, ${what}'), { code: 'EACCES', syscall: '${syscall}' })`;
+  const port = await start(...refusing('port.cjs', `require('node:net').Server.prototype.listen = function () { process.nextTick(() => this.emit('error', ${denied('0.0.0.0:443', 'listen')})); return this; };`), '--host', '0.0.0.0', '--port', '443');
+  assert.equal(port.code, 1);
+  assert.match(port.stderr, TIME);
+  assert.equal(port.stderr.replace(TIME, ''), 'coop-server: this user may not listen on port 443: choose another --port, 1024 or above\n');
+
+  // The same code for the database is not about the port.
+  const file = join(dir, 'kept.db');
+  const database = await run(process.execPath, [...refusing('file.cjs', `const fs = require('node:fs'); const { openSync } = fs; fs.openSync = (path, ...rest) => { if (path === ${JSON.stringify(file)}) throw ${denied('open kept.db', 'open')}; return openSync(path, ...rest); };`), '--port', '0', '--invited-only', '--db', file], { env });
+  assert.equal(database.code, 1);
+  assert.equal(database.stderr.replace(TIME, ''), 'coop-server: EACCES: permission denied, open kept.db\n');
+});
+
+test('a whole git clone command, or curly quotes, is not taken for the address of a repository', async (t) => {
+  const { command } = folder(t);
+  assert.equal((await command('invite', 'maya', '--repo', SHOP, '--address', ADDRESS)).code, 0);
+  const before = (await command('people')).stdout;
+  for (const repo of ['git clone https://bitbucket.org/acme/shop.git', 'git clone git@bitbucket.org:acme/shop.git', '\u201chttps://github.com/acme/shop\u201d']) {
+    for (const cmd of [['invite', 'bob', '--repo', repo, '--address', ADDRESS], ['allow', 'maya', '--repo', repo]]) {
+      const refused = await command(...cmd);
+      assert.equal(refused.code, 1, `${cmd[0]}: ${repo}`);
+      assert.match(refused.stderr, /--repo is not the address of a repository/, repo);
+    }
+  }
+  assert.equal((await command('people')).stdout, before, 'nobody was added, and maya has no more repositories');
+  // These are addresses of repositories, and still work.
+  for (const [name, repo, board] of [
+    ['ana', 'https://dev.azure.com/acme/My Shop/_git/web', 'dev.azure.com/acme/my shop/web'],
+    ['ben', '/srv/git/my shop.git', '/srv/git/my shop'],
+    ['cy', ' https://bitbucket.org/acme/shop.git ', 'bitbucket.org/acme/shop'],
+  ]) {
+    const ok = await command('invite', name, '--repo', repo, '--address', ADDRESS);
+    assert.equal(ok.code, 0, `${repo}: ${ok.stderr}`);
+    assert.ok(ok.stderr.includes(`  ${board}\n`), `${repo}: ${ok.stderr}`);
+  }
+});
+
+test('a relay does not start with a personal invite in COOP_TOKEN, which would let nobody in', async (t) => {
+  const { db, invite, relay } = folder(t);
+  const line = await invite('ana', SHOP);
+  const secret = line.split('#')[1];
+  for (const given of [
+    { args: [], token: line },
+    { args: ['--token', line], token: '' },
+    { args: [], token: `"${line}"` },
+  ]) {
+    // A relay that starts all the same is ended after five seconds.
+    const child = spawn(process.execPath, [SERVER, '--port', '0', '--db', db, ...given.args], {
+      env: { ...process.env, ...env, COOP_TOKEN: given.token },
+      timeout: 5000,
+    });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk));
+    const code = await new Promise((resolve) => child.on('close', resolve));
+    assert.doesNotMatch(output, /listening on/);
+    assert.equal(code, 1);
+    assert.match(output, /COOP_TOKEN/);
+    assert.ok(!output.includes(secret) && !output.includes(ADDRESS), 'the invite is not in the log');
+  }
+
+  // Management commands still work when COOP_TOKEN holds the caller's personal invite.
+  const withInviteEnv = (...args) => run(process.execPath, [SERVER, ...args, '--db', db], { env: { ...env, COOP_TOKEN: line } });
+  assert.equal((await withInviteEnv('invite', 'ben', '--repo', SHOP, '--address', ADDRESS)).code, 0);
+  assert.equal((await withInviteEnv('allow', 'ben', '--repo', DOCS)).code, 0);
+  assert.match((await withInviteEnv('people')).stdout, /ben/);
+  assert.equal((await withInviteEnv('remove', 'ben')).code, 0);
+
+  // An ordinary team token containing `#` continues to work.
+  const started = await relay('team#token');
+  assert.equal((await join1x(t, started, { token: 'team#token', user: 'ana' })).first.t, 'welcome');
 });

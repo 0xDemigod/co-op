@@ -3,8 +3,8 @@
 // in fixed words why a checkout cannot reach a relay over TLS.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { connect as connectTcp } from 'node:net';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { connect as connectTcp, createServer as createTcpServer } from 'node:net';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { connect } from 'node:tls';
@@ -306,8 +306,41 @@ test('the relay stops at once, whatever connections are open that never became a
   }
 });
 
+test("#832: the container's check finds the relay on its port and with its certificate", { skip: !hasOpenssl && 'needs openssl' }, async () => {
+  const command = /^HEALTHCHECK .*\\\r?\n +CMD (.+?)\r?$/m.exec(readFileSync(new URL('../deploy/Dockerfile', import.meta.url), 'utf8'))[1];
+  assert.ok(command.includes('7667'), command);
+  /** Runs the check as Docker does, with the relay on `port`: named by COOP_PORT, or taken for the usual one, which may be in use here. */
+  const check = (port, named, tls) =>
+    run('sh', ['-c', named ? command : command.replace('7667', port)], {
+      env: { COOP_PORT: named ? String(port) : '', COOP_TLS_CERT: tls?.cert ?? '', COOP_TLS_KEY: tls?.key ?? '' },
+    });
+  const healthy = { code: 0, stdout: '', stderr: '' };
+  const unhealthy = { code: 1, stdout: '', stderr: '' };
+
+  // Takes the connection and never answers.
+  const sockets = [];
+  const silent = createTcpServer((socket) => sockets.push(socket.on('error', () => {})));
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  try {
+    // The certificate is self-signed, and for another name.
+    for (const tls of [undefined, pki.elsewhere]) {
+      const checked = await startRelay(join(world.dir, 'checked'), TOKEN, { tls });
+      const all = (port) => Promise.all([check(port, false, tls), check(port, true, tls)]);
+      try {
+        assert.deepEqual(await all(checked.port), [healthy, healthy], `${checked.url} answers`);
+      } finally {
+        await checked.stop();
+      }
+      assert.deepEqual(await all(checked.port), [unhealthy, unhealthy], `${checked.url} is gone`);
+      assert.deepEqual(await all(silent.address().port), [unhealthy, unhealthy], `${checked.url} does not answer`);
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    silent.close();
+  }
+});
+
 test('a certificate without the rest of its chain is told from one that is not trusted', { skip: !hasOpenssl && 'needs openssl' }, async () => {
-  const { readFileSync } = await import('node:fs');
   const { createServer } = await import('node:tls');
   const { tlsProblem } = await import('../packages/daemon/src/relay.ts');
   const dir = join(world.dir, 'chain');
@@ -331,4 +364,87 @@ test('a certificate without the rest of its chain is told from one that is not t
   const alone = await said(cert);
   assert.match(alone, /--tls-cert/, 'the certificate alone: what whoever runs the relay has to do');
   assert.match(alone, /NODE_EXTRA_CA_CERTS/, 'the certificate alone, from an authority of your own');
+});
+
+/** In dir, as with a public authority: a root, one in the middle that it signed, and the certificate of the relay that the middle one signed. */
+function chained(dir) {
+  mkdirSync(dir);
+  const openssl = (args) => assert.equal(spawnSync('openssl', args.split(' '), { cwd: dir }).status, 0, args);
+  certificate(dir, 'root', 'root', 'DNS:root.invalid');
+  writeFileSync(join(dir, 'middle.txt'), 'basicConstraints=critical,CA:TRUE\n');
+  writeFileSync(join(dir, 'names.txt'), 'subjectAltName=DNS:localhost\n');
+  for (const [name, signer, more] of [['middle', 'root.cert', 'middle.txt'], ['relay', 'middle', 'names.txt'], ['direct', 'root.cert', 'names.txt']]) {
+    openssl(`req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=${name} -keyout ${name}.key.pem -out ${name}.request.pem`);
+    openssl(`x509 -req -in ${name}.request.pem -CA ${signer}.pem -CAkey ${signer.split('.')[0]}.key.pem -CAcreateserial -days 2 -extfile ${more} -out ${name}.pem`);
+  }
+  const read = (name) => readFileSync(join(dir, name), 'utf8');
+  writeFileSync(join(dir, 'fullchain.pem'), read('relay.pem') + read('middle.pem'));
+  writeFileSync(join(dir, 'reversed.pem'), read('relay.pem') + read('root.cert.pem'));
+  writeFileSync(join(dir, 'disordered.pem'), read('relay.pem') + read('root.cert.pem') + read('middle.pem'));
+}
+
+const unchained = /^\S+Z warning: .*fullchain\.pem/m;
+
+test('#1096: the relay says at the start that its certificate comes without the one that signed it', { skip: !hasOpenssl && 'needs openssl' }, async () => {
+  const dir = join(world.dir, 'whole-chain');
+  chained(dir);
+  // A self-signed certificate that says it may not sign others, as some tools make them.
+  const made = spawnSync('openssl', 'req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=own -addext keyUsage=critical,digitalSignature -keyout own.key.pem -out own.pem'.split(' '), { cwd: dir });
+  assert.equal(made.status, 0, String(made.stderr));
+  const log = async (cert, key) => {
+    const started = await startRelay(dir, TOKEN, { tls: { cert: join(dir, cert), key: join(dir, key) } });
+    await waitFor(() => /certificate valid until/.test(started.output()), { what: 'the line about the certificate' });
+    await started.stop();
+    return started.output();
+  };
+  assert.doesNotMatch(await log('fullchain.pem', 'relay.key.pem'), unchained, 'the whole chain');
+  assert.doesNotMatch(await log('disordered.pem', 'relay.key.pem'), unchained, 'the one that signed it, further down in the file');
+  assert.doesNotMatch(await log('root.cert.pem', 'root.key.pem'), unchained, 'self-signed: nobody else signed it');
+  assert.doesNotMatch(await log('own.pem', 'own.key.pem'), unchained, 'self-signed, and not for signing others');
+  assert.match(await log('relay.pem', 'relay.key.pem'), unchained, 'the certificate alone');
+  assert.match(await log('reversed.pem', 'relay.key.pem'), unchained, 'a second one in the file, which is not the one that signed it');
+  assert.match(await log('direct.pem', 'direct.key.pem'), unchained, 'signed directly by an authority that Node.js does not know');
+
+  // The same one, where Node.js knows that authority.
+  const known =
+    'data:text/javascript,' +
+    encodeURIComponent(
+      "import Module from 'node:module'; import { readFileSync } from 'node:fs'; const load = Module._load;" +
+        "Module._load = (id, ...rest) => (id === 'node:tls' ? { ...load(id, ...rest), rootCertificates: [readFileSync(process.env.TEST_ROOT, 'utf8')] } : load(id, ...rest));",
+    );
+  const child = spawn(
+    process.execPath,
+    ['--import', known, SERVER, '--port', '0', '--token', TOKEN, '--db', ':memory:', '--tls-cert', join(dir, 'direct.pem'), '--tls-key', join(dir, 'direct.key.pem')],
+    { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TEST_ROOT: join(dir, 'root.cert.pem') } },
+  );
+  let output = '';
+  child.stdout.on('data', (chunk) => (output += chunk));
+  child.stderr.on('data', (chunk) => (output += chunk));
+  try {
+    await waitFor(() => /certificate valid until/.test(output), { what: `the line about the certificate: ${output}` });
+    assert.doesNotMatch(output, unchained, 'signed directly by an authority that Node.js knows');
+  } finally {
+    await endProcess(child);
+  }
+});
+
+test('#1096: on SIGHUP the relay says it of the renewed certificate', { skip: (!hasOpenssl && 'needs openssl') || (process.platform === 'win32' && 'Windows has no SIGHUP to send: the relay is restarted there') }, async () => {
+  const dir = join(world.dir, 'renewed-chain');
+  chained(dir);
+  const live = join(dir, 'live.pem');
+  copyFileSync(join(dir, 'fullchain.pem'), live);
+  const renewing = await startRelay(dir, TOKEN, { tls: { cert: live, key: join(dir, 'relay.key.pem') } });
+  const reads = () => renewing.output().split('certificate and key read again').length - 1;
+  try {
+    await waitFor(() => /certificate valid until/.test(renewing.output()), { what: 'the line about the certificate' });
+    renewing.child.kill('SIGHUP');
+    await waitFor(() => reads() === 1, { what: 'the whole chain to be read again' });
+    copyFileSync(join(dir, 'relay.pem'), live);
+    assert.doesNotMatch(renewing.output(), unchained, 'the whole chain');
+    renewing.child.kill('SIGHUP');
+    await waitFor(() => unchained.test(renewing.output()), { what: `the warning about the certificate alone: ${renewing.output()}` });
+    assert.equal(reads(), 2, 'it is in use all the same');
+  } finally {
+    await renewing.stop();
+  }
 });

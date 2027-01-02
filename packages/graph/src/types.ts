@@ -10,6 +10,7 @@ const TYPES: Record<string, SymbolKind> = {
   class_declaration: 'class',
   record_declaration: 'class',
   struct_declaration: 'class',
+  union_declaration: 'class',
   interface_declaration: 'interface',
   annotation_type_declaration: 'interface',
   enum_declaration: 'enum',
@@ -82,7 +83,7 @@ export function extractTypes(root: Node, language: 'java' | 'c_sharp', check?: '
       const names = list.length ? list.map((item) => item.childForFieldName('name')?.text) : [node.type === 'indexer_declaration' ? 'this' : node.childForFieldName('name')?.text];
       const holder = java || !list.length ? node : named(node).find((child) => child.type === 'variable_declaration');
       // `int size[]` in Java: its name says a part of its type.
-      const result = list.some((item) => item.childForFieldName('dimensions')) || node.type === 'indexer_declaration' ? undefined : (holder?.childForFieldName('returns') ?? holder?.childForFieldName('type'))?.text;
+      const result = list.some((item) => item.childForFieldName('dimensions')) || node.type === 'indexer_declaration' ? undefined : node.type === 'enum_constant' ? owner : (holder?.childForFieldName('returns') ?? holder?.childForFieldName('type'))?.text;
       // `int a, b, c`: read once for all of them.
       let one: SymbolInfo | undefined;
       for (const [i, name] of names.entries()) {
@@ -98,6 +99,7 @@ export function extractTypes(root: Node, language: 'java' | 'c_sharp', check?: '
     ((info.bases ??= {})[name] ??= []).push(...basesOf(node, java), ...givenBy(node, java));
     const symbol = add(name, TYPES[node.type] as SymbolKind, node, space);
     if (!java && node.children.some((child) => child?.type === 'modifier' && child.text === 'static')) symbol.isStatic = true;
+    if (node.type === 'union_declaration') add(`${name}.Value`, 'field', node, space);
     if (node.type === 'record_declaration') {
       const parameters = node.childForFieldName('parameters') ?? named(node).find((child) => child.type === 'parameter_list');
       for (const parameter of named(parameters)) {
@@ -188,7 +190,7 @@ function basesOf(node: Node, java: boolean): string[] {
 function givenBy(node: Node, java: boolean): string[] {
   const type = node.type === 'enum_declaration' ? 'Enum' : null;
   if (java) return ['java.lang.Object', ...(type ? ['java.lang.Enum'] : []), ...(node.type === 'record_declaration' ? ['java.lang.Record'] : [])];
-  const struct = type || node.type === 'struct_declaration' || node.children.some((child) => child?.type === 'struct');
+  const struct = type || node.type === 'struct_declaration' || node.type === 'union_declaration' || node.children.some((child) => child?.type === 'struct');
   // `Level?` of a struct is another type, with members of its own.
   return ['System.Object', ...(type ? ['System.Enum'] : []), ...(struct ? ['System.Nullable'] : []), ...(node.type === 'record_declaration' ? ['record'] : [])];
 }
@@ -210,6 +212,7 @@ function membersOf(type: Node, java: boolean): { node: Node; label: string }[] {
   });
   const first = type.type === 'record_declaration' ? (type.childForFieldName('parameters') ?? named(type).find((child) => child.type === 'parameter_list')) : null;
   for (const node of named(first)) found.push({ node, label: `${node.childForFieldName('name')?.text}${java ? '()' : ''}` });
+  if (type.type === 'union_declaration') found.push({ node: type.childForFieldName('name') ?? type, label: 'Value' });
   return found;
 }
 
@@ -278,6 +281,8 @@ function formsOf(root: Node, java: boolean, needs: Map<string, string[] | null>)
           }
         }
         if (/^(class|record|struct)_declaration$/.test(child.type) && (found.get(maker)?.length === makers || child.type === 'struct_declaration')) add(maker, { params: [], min: 0, max: 0, made: true });
+        // `new Pet(cat)`: a union has a constructor for each of its types, and the empty one of a struct.
+        if (child.type === 'union_declaration') add(maker, { params: ['value'], min: 0, max: 1, made: true });
       } else if (AROUND.has(child.type) || child.type.endsWith('namespace_declaration')) visit(child, owner);
     }
   };
@@ -291,6 +296,8 @@ interface Scope {
   fields: Names;
   /** It has members that are not written here. */
   open: boolean;
+  /** Java: the class it is made on, when that is the only type it writes beside it. */
+  above?: string;
 }
 
 /**
@@ -301,12 +308,14 @@ function usesOf(root: Node, java: boolean, info: FileInfo): Use[] {
   const uses = new Map<string, Use>();
   const heirs: Use[] = [];
   const own = new Set(info.symbols.filter((symbol) => symbol.kind !== 'method' && symbol.kind !== 'field').map((symbol) => symbol.name.slice(symbol.name.lastIndexOf('.') + 1)));
-  for (const node of root.descendantsOfType(['type_parameter', 'class_declaration', 'interface_declaration', 'enum_declaration', 'record_declaration'])) {
+  for (const node of root.descendantsOfType(['type_parameter', 'class_declaration', 'interface_declaration', 'enum_declaration', 'record_declaration', 'struct_declaration', 'union_declaration'])) {
     const name = node?.childForFieldName('name') ?? (node?.type === 'type_parameter' ? named(node).find((child) => child.type === 'type_identifier') : null);
     if (name) own.add(name.text);
   }
   let scopes: Scope[] = [];
   let locals: Names = new Map();
+  /** Nesting depth of the bodies of classes without a name (`new Other() { ... }`), whose base is not told. */
+  let anonymous = 0;
 
   const use = (path: string, calls?: number, bare?: true): void => {
     const [name = '', ...steps] = path.split(' ');
@@ -339,6 +348,9 @@ function usesOf(root: Node, java: boolean, info: FileInfo): Use[] {
         const written = item.childForFieldName('dimensions') ? null : type;
         bind(names, item.childForFieldName('name')?.text, written?.text === 'var' ? typeOf(java ? item.childForFieldName('value') : named(item).at(-1)) : typeName(written), written);
       }
+    } else if (type?.text === 'var' && node.type === 'resource') {
+      const name = node.childForFieldName('name');
+      if (name?.type === 'identifier') bind(names, name.text, typeOf(node.childForFieldName('value')));
     } else if (type?.text === 'var' && node.type === (java ? 'enhanced_for_statement' : 'foreach_statement')) {
       const source = node.childForFieldName(java ? 'value' : 'right');
       const name = node.childForFieldName(java ? 'name' : 'left');
@@ -449,7 +461,22 @@ function usesOf(root: Node, java: boolean, info: FileInfo): Use[] {
     java
       ? node.type === 'type_identifier' || node.type === 'scoped_type_identifier'
       : (node.type === 'identifier' || node.type === 'qualified_name' || node.type === 'generic_name') &&
-        (/^(base_list|type_argument_list|nullable_type|array_type|type_parameter_constraint)$/.test(parent.type) || [...field(parent, 'type'), ...field(parent, 'returns')].some((type) => type.id === node.id));
+        (/^(base_list|type_argument_list|nullable_type|array_type|type_parameter_constraint|union_case_list)$/.test(parent.type) || [...field(parent, 'type'), ...field(parent, 'returns')].some((type) => type.id === node.id));
+  /**
+   * Java: `check(order)`, `this.check(order)` and `super.check(order)` on a class of this file, which has it from the one
+   * it is made on. Told only when that is the one place it can come from: one of the classes around the place has one
+   * base and no interface beside it, no class here writes a method of that name, and no static import brings one.
+   */
+  const fromAbove = (name: string, aside: 'this' | 'super' | '', calls?: number): void => {
+    if (anonymous) return;
+    const open = scopes.filter((scope) => scope.open);
+    const above = open.length === 1 ? open[0]?.above : undefined;
+    // `super` is the base of the class it is written in; what a class around that one has is not it.
+    if (!above || (aside === 'super' && open[0] !== scopes[0]) || own.has(rootSymbol(above))) return;
+    // What may be another one of that name: a method written here, or one that a static import brings.
+    if (aside !== 'super' && (info.imports.some((item) => item.local === name) || info.symbols.some((symbol) => symbol.name.endsWith(`.${name}`)))) return;
+    use(`${above}.${name}`, calls);
+  };
 
   const visit = (node: Node, parent: Node): void => {
     if (TYPES[node.type] && node.type !== 'delegate_declaration') return declare(node);
@@ -464,12 +491,18 @@ function usesOf(root: Node, java: boolean, info: FileInfo): Use[] {
       const expression = parent.parent?.parent;
       const selector = expression?.type === 'switch_expression' ? expression.childForFieldName('condition') : null;
       for (const label of named(node)) if (label.type === 'identifier') member(selector, label.text);
-    } else if (node.type === 'method_invocation' && !node.childForFieldName('object')) {
-      // `max(1)` of a static import, unless a method of that name can be there without one.
+    } else if (node.type === 'method_invocation') {
+      const object = node.childForFieldName('object');
       const name = node.childForFieldName('name')?.text ?? '';
-      if (info.imports.some((item) => item.local === name) && !scopes.some((scope) => scope.open) && !info.symbols.some((symbol) => symbol.name.endsWith(`.${name}`))) use(name, argumentsOf(node));
-    } else if (node.type === 'method_invocation') member(node.childForFieldName('object'), node.childForFieldName('name')?.text, argumentsOf(node));
-    else if (node.type === 'method_reference') {
+      const calls = argumentsOf(node);
+      const aside = !object ? ('' as const) : object.text === 'this' ? ('this' as const) : object.text === 'super' ? ('super' as const) : null;
+      if (aside === null) member(object, name, calls);
+      else {
+        // `max(1)` of a static import, unless a method of that name can be there without one.
+        if (!object && info.imports.some((item) => item.local === name) && !scopes.some((scope) => scope.open) && !info.symbols.some((symbol) => symbol.name.endsWith(`.${name}`))) use(name, calls);
+        if (java && name) fromAbove(name, aside, calls);
+      }
+    } else if (node.type === 'method_reference') {
       const [object, name] = named(node);
       if (object?.type === 'identifier') {
         if (name) member(object, name.text);
@@ -495,7 +528,12 @@ function usesOf(root: Node, java: boolean, info: FileInfo): Use[] {
         for (const item of named(node.childForFieldName('initializer'))) if (item.type === 'assignment_expression' && item.childForFieldName('left')?.type === 'identifier') use(`${type}.${item.childForFieldName('left')?.text}`);
       }
     }
-    for (const child of named(node)) visit(child, node);
+    for (const child of named(node)) {
+      const body = node.type === 'object_creation_expression' && child.type === 'class_body';
+      if (body) anonymous++;
+      visit(child, node);
+      if (body) anonymous--;
+    }
   };
   /** What a type of this file has to have, or says it takes over, from each type it is made on. */
   const inherit = (node: Node, bases: string[], given: string[]): void => {
@@ -532,7 +570,9 @@ function usesOf(root: Node, java: boolean, info: FileInfo): Use[] {
     }
     // What a class has from a C# interface is not used through the class.
     const bases = basesOf(node, java).filter((name) => java || node.type === 'interface_declaration' || !/(^|\.)I\p{Lu}/u.test(name));
-    scopes = [{ fields, open: java ? bases.length > 0 : bases.length > 0 || /\bpartial\b/.test(modifiersOf(node)) }, ...scopes];
+    // Java: the one class it is made on, when it writes no interface beside it: `check(1)` there leads to it.
+    const above = java && node.type === 'class_declaration' && node.childForFieldName('superclass') && bases.length === 1 && /^\p{Lu}[\w$]*(\.\p{Lu}[\w$]*)*$/u.test(bases[0] as string) ? bases[0] : undefined;
+    scopes = [{ fields, open: java ? bases.length > 0 : bases.length > 0 || /\bpartial\b/.test(modifiersOf(node)), ...(above && { above }) }, ...scopes];
     for (const child of named(node)) if (child.id !== body?.id) visit(child, node);
     for (const item of parts(body)) {
       locals = new Map();
