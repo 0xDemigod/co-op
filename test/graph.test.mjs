@@ -4250,6 +4250,49 @@ test('Python: what a name is can be asked first with match, or with type', async
   }
 });
 
+test("TypeScript, JavaScript: a name read straight on import('./api') is told when a teammate removed it", async (t) => {
+  const api = 'export function load(id: string) {}\nexport interface Row { id: string }\nexport default 1;\n';
+  const his = api.replace('load', 'fetchRow').replace('Row {', 'Line {');
+  const use = (code) => told(t, { 'src/api.ts': api, 'src/other.ts': api, 'src/page.ts': '' }, { 'src/api.ts': his }, 'src/page.ts', `${code}\n`);
+  for (const code of [
+    "export let row: import('./api').Row | null;",
+    "export function show(rows: Map<string, import('./api').Row>) {}",
+    "export type Row = import('./api').Row;",
+    "export type Row = import/* c */('./api').Row;",
+    "export const row = {} as import('./api').Row;",
+    "export const row = {} satisfies import('./api').Row;",
+    "export function isRow(x: unknown): x is import('./api').Row { return true; }",
+    "export function assertRow(x: unknown): asserts x is import('./api').Row {}",
+    "export type Row<T extends import('./api').Row> = T;",
+    "export type Row<T = import('./api').Row> = T;",
+    "export class Row implements import('./api').Row {}",
+  ]) assert.deepEqual(await use(code), ['Row'], code);
+  for (const code of [
+    "export let load: typeof import('./api').load;",
+    "export async function page() { return (await import('./api')).load('a'); }",
+    "export async function page() { return ((await import('./api'))).load('a'); }",
+    "export async function page() { return (await (import('./api'))).load('a'); }",
+    "export const load = (await import('./api')).load;",
+    "export const open = async () => ({ open: (await import('./api')).load });",
+    "export async function page() { return (await import('./api')).load('a').then((row) => row); }",
+  ]) assert.deepEqual(await use(code), ['load'], code);
+  for (const code of [
+    // The code works without it.
+    "export async function page() { return (await import('./api')).load?.('a'); }",
+    "export async function page() { return (await import('./api')).load ?? null; }",
+    "export async function page() { if ((await import('./api')).load) return 1; }",
+    // Not a name of that file, or none that can be told.
+    "export const page = () => import('./api').then(show).catch(show).finally(show);",
+    "export const page = () => import('./api').load;",
+    "export const page = import('./api').load as any;",
+    "export async function page() { return (await import('./api')).default; }",
+    "export async function page(load: string) { return (await import('./api'))[load]; }",
+    "export async function page() { return (await import('./other')).load('a'); }",
+    "export async function page() { return (await fetch('./api')).load; }",
+    "// import('./api').Row\nexport const text = \"import('./api').Row\";",
+  ]) assert.deepEqual(await use(code), [], code);
+});
+
 test('Java: a member used on a constant of an enum is told', async (t) => {
   const status = 'package shop;\npublic enum Status implements Named {\n  OPEN, PAID { @Override public int rank() { return 2; } };\n  public int code;\n  public int rank() { return 1; }\n  public String label() { return ""; }\n  public Status next() { return PAID; }\n}\n';
   const files = { 'shop/Status.java': status, 'shop/Named.java': 'package shop;\npublic interface Named { default String title() { return ""; } }\n', 'shop/Order.java': 'package shop;\npublic class Order { public enum Kind { NEW; public int rank() { return 1; } } }\n' };
