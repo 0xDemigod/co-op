@@ -1420,7 +1420,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.9+e822b6392a" : "dev";
+var BUILD = true ? "2.0.9+9e4ea16986" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -1811,7 +1811,16 @@ function resolveAmong(from, specifier, candidates, aliases, known = candidates, 
   const bases = [];
   const python = from.endsWith(".py");
   if (specifier === "." || specifier === ".." || specifier.startsWith("./") || specifier.startsWith("../")) {
-    bases.push(posix.join(posix.dirname(from), specifier));
+    const base = posix.join(posix.dirname(from), specifier);
+    if (EXTENSIONS.includes(posix.extname(from)) && /\/$|(?:^|\/)\.\.?$/.test(specifier)) {
+      if (base === ".." || base.startsWith("../")) return null;
+      for (const extension of EXTENSIONS) {
+        const index = posix.join(base, `index${extension}`);
+        if (candidates.has(index)) return index;
+      }
+      return null;
+    }
+    bases.push(base);
   } else if (python) {
     if (PYTHON_MODULES.has(specifier) || PYTHON_PACKAGES.has(specifier.split("/", 1)[0])) return null;
     const own = posix.dirname(from);
